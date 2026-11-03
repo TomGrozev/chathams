@@ -6,6 +6,9 @@ defmodule Chathams.Settings.Setting do
 
   @derive {
     Blank.Schema,
+    # Blank's derive turns literal field names into patterns the compiler reads
+    # as impossible matches; nil makes it fall back to the primary key, which
+    # for the single settings row is the same value.
     fields: [
       review_threshold: [label: "Review threshold"],
       duplicate_min_filled_boxes: [label: "Duplicate minimum filled boxes"],
@@ -37,9 +40,6 @@ defmodule Chathams.Settings.Setting do
       sheet_footer_line_2: [label: "Footer line 2"],
       sheet_portal_address: [label: "Staff portal address"]
     ],
-    # Blank's derive turns literal field names into patterns the compiler reads
-    # as impossible matches; nil makes it fall back to the primary key, which
-    # for the single settings row is the same value.
     identity_field: nil,
     order_field: nil
   }
