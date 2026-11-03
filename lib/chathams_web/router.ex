@@ -37,6 +37,9 @@ defmodule ChathamsWeb.Router do
   blank_admin "/admin" do
     admin_page("/staff", ChathamsWeb.Admin.StaffLive)
     admin_page("/settings/chathams", ChathamsWeb.Admin.SettingsLive)
+    admin_page("/products", ChathamsWeb.Admin.ProductsLive)
+
+    live("/poster", ChathamsWeb.Admin.PosterLive, :poster)
   end
 
   # Other scopes may use custom stacks.
