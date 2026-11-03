@@ -1,0 +1,157 @@
+defmodule Chathams.Settings.Setting do
+  @moduledoc false
+
+  use Ecto.Schema
+  import Ecto.Changeset
+
+  @derive {
+    Blank.Schema,
+    fields: [
+      review_threshold: [label: "Review threshold"],
+      duplicate_min_filled_boxes: [label: "Duplicate minimum filled boxes"],
+      duplicate_match_share: [label: "Duplicate match share (%)"],
+      scan_retention_days: [label: "Scan retention (days from Post)"],
+      reminder_limit: [label: "Reminder limit ($)"],
+      reminder_interval_weeks: [label: "Reminder interval (weeks)"],
+      reminder_weekday: [label: "Reminder weekday (1 = Monday)"],
+      reminders_enabled: [label: "Reminders enabled"],
+      reminder_text_normal: [label: "Normal reminder text"],
+      reminder_text_firm: [label: "Firm reminder text"],
+      reminders_before_firm: [label: "Reminders in a row before the firm text"],
+      bank_details: [label: "Bank details"],
+      email_sender: [label: "Email sender address"],
+      sheet_title: [label: "Ledger sheet title"],
+      sheet_tagline: [label: "Ledger sheet tagline"],
+      sheet_instruction_1_lead: [label: "Instruction 1 lead"],
+      sheet_instruction_1_body: [label: "Instruction 1 body"],
+      sheet_instruction_2_lead: [label: "Instruction 2 lead"],
+      sheet_instruction_2_body: [label: "Instruction 2 body"],
+      sheet_instruction_3_lead: [label: "Instruction 3 lead"],
+      sheet_instruction_3_body: [label: "Instruction 3 body"],
+      sheet_instruction_4_lead: [label: "Instruction 4 lead"],
+      sheet_instruction_4_body: [label: "Instruction 4 body"],
+      sheet_purchases_heading: [label: "Purchases column heading"],
+      sheet_cash_paid_heading: [label: "Cash paid column heading"],
+      sheet_blank_row_instruction: [label: "Blank row sid instruction"],
+      sheet_footer_line_1: [label: "Footer line 1"],
+      sheet_footer_line_2: [label: "Footer line 2"],
+      sheet_portal_address: [label: "Staff portal address"]
+    ],
+    identity_field: :id,
+    order_field: :id
+  }
+
+  @primary_key {:id, :integer, autogenerate: false}
+  schema "settings" do
+    field :review_threshold, :float
+    field :duplicate_min_filled_boxes, :integer
+    field :duplicate_match_share, :integer
+    field :scan_retention_days, :integer
+    field :reminder_limit, :decimal
+    field :reminder_interval_weeks, :integer
+    field :reminder_weekday, :integer
+    field :reminders_enabled, :boolean
+    field :reminder_text_normal, :string
+    field :reminder_text_firm, :string
+    field :reminders_before_firm, :integer
+    field :bank_details, :string
+    field :email_sender, :string
+
+    field :sheet_title, :string
+    field :sheet_tagline, :string
+    field :sheet_instruction_1_lead, :string
+    field :sheet_instruction_1_body, :string
+    field :sheet_instruction_2_lead, :string
+    field :sheet_instruction_2_body, :string
+    field :sheet_instruction_3_lead, :string
+    field :sheet_instruction_3_body, :string
+    field :sheet_instruction_4_lead, :string
+    field :sheet_instruction_4_body, :string
+    field :sheet_purchases_heading, :string
+    field :sheet_cash_paid_heading, :string
+    field :sheet_blank_row_instruction, :string
+    field :sheet_footer_line_1, :string
+    field :sheet_footer_line_2, :string
+    field :sheet_portal_address, :string
+
+    timestamps(type: :utc_datetime)
+  end
+
+  @fields [
+    :review_threshold,
+    :duplicate_min_filled_boxes,
+    :duplicate_match_share,
+    :scan_retention_days,
+    :reminder_limit,
+    :reminder_interval_weeks,
+    :reminder_weekday,
+    :reminders_enabled,
+    :reminder_text_normal,
+    :reminder_text_firm,
+    :reminders_before_firm,
+    :bank_details,
+    :email_sender,
+    :sheet_title,
+    :sheet_tagline,
+    :sheet_instruction_1_lead,
+    :sheet_instruction_1_body,
+    :sheet_instruction_2_lead,
+    :sheet_instruction_2_body,
+    :sheet_instruction_3_lead,
+    :sheet_instruction_3_body,
+    :sheet_instruction_4_lead,
+    :sheet_instruction_4_body,
+    :sheet_purchases_heading,
+    :sheet_cash_paid_heading,
+    :sheet_blank_row_instruction,
+    :sheet_footer_line_1,
+    :sheet_footer_line_2,
+    :sheet_portal_address
+  ]
+
+  @doc false
+  @spec changeset(struct(), map()) :: Ecto.Changeset.t()
+  def changeset(setting, attrs) do
+    setting
+    |> cast(attrs, @fields)
+    |> validate_required(@fields)
+    |> validate_number(:review_threshold,
+      greater_than_or_equal_to: 0,
+      less_than_or_equal_to: 1
+    )
+    |> validate_number(:duplicate_min_filled_boxes, greater_than_or_equal_to: 1)
+    |> validate_number(:duplicate_match_share,
+      greater_than_or_equal_to: 1,
+      less_than_or_equal_to: 100
+    )
+    |> validate_number(:scan_retention_days, greater_than_or_equal_to: 0)
+    |> validate_number(:reminder_limit, greater_than_or_equal_to: 0)
+    |> validate_number(:reminder_interval_weeks, greater_than_or_equal_to: 1)
+    |> validate_number(:reminder_weekday,
+      greater_than_or_equal_to: 1,
+      less_than_or_equal_to: 7
+    )
+    |> validate_number(:reminders_before_firm, greater_than_or_equal_to: 1)
+    |> validate_format(:email_sender, ~r/^[^@\s]+@[^@\s]+$/, message: "must be an email address")
+    |> validate_length(:reminder_text_normal, max: 2000)
+    |> validate_length(:reminder_text_firm, max: 2000)
+    |> validate_length(:bank_details, max: 500)
+    |> validate_length(:email_sender, max: 254)
+    |> validate_length(:sheet_title, max: 40)
+    |> validate_length(:sheet_tagline, max: 80)
+    |> validate_length(:sheet_instruction_1_lead, max: 30)
+    |> validate_length(:sheet_instruction_1_body, max: 150)
+    |> validate_length(:sheet_instruction_2_lead, max: 30)
+    |> validate_length(:sheet_instruction_2_body, max: 150)
+    |> validate_length(:sheet_instruction_3_lead, max: 30)
+    |> validate_length(:sheet_instruction_3_body, max: 150)
+    |> validate_length(:sheet_instruction_4_lead, max: 30)
+    |> validate_length(:sheet_instruction_4_body, max: 150)
+    |> validate_length(:sheet_purchases_heading, max: 20)
+    |> validate_length(:sheet_cash_paid_heading, max: 20)
+    |> validate_length(:sheet_blank_row_instruction, max: 80)
+    |> validate_length(:sheet_footer_line_1, max: 60)
+    |> validate_length(:sheet_footer_line_2, max: 100)
+    |> validate_length(:sheet_portal_address, max: 120)
+  end
+end

@@ -37,6 +37,7 @@ defmodule ChathamsWeb.Router do
   blank_admin "/admin" do
     admin_page("/staff", ChathamsWeb.Admin.StaffLive)
     admin_page("/sheets", ChathamsWeb.Admin.SheetsLive)
+    admin_page("/settings/chathams", ChathamsWeb.Admin.SettingsLive)
 
     get "/sheets/sheet/blank", ChathamsWeb.SheetController, :blank
   end
