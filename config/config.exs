@@ -14,10 +14,6 @@ config :chathams,
 config :blank,
   endpoint: ChathamsWeb.Endpoint,
   repo: Chathams.Repo,
-  user_module: Chathams.Accounts.Staff,
-  user_table: :staff,
-  user_table_pk: :sid,
-  user_table_pk_type: :string,
   use_local_timezone: true
 
 # Configure the endpoint

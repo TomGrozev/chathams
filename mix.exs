@@ -59,6 +59,7 @@ defmodule Chathams.MixProject do
        compile: false,
        depth: 1},
       {:swoosh, "~> 1.16"},
+      {:csv, "~> 3.2"},
       {:req, "~> 0.5"},
       {:telemetry_metrics, "~> 1.0"},
       {:telemetry_poller, "~> 1.0"},
@@ -70,7 +71,6 @@ defmodule Chathams.MixProject do
       {:image, "~> 0.62"},
       {:evision, "~> 0.2"},
       {:pdfium, "~> 0.1"},
-      {:tesseract_ocr, "~> 0.1.5"},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:sobelow, "~> 0.13", only: [:dev, :test], runtime: false}
     ]
