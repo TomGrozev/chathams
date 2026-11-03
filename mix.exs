@@ -96,6 +96,10 @@ defmodule Chathams.MixProject do
         "phx.digest"
       ],
       precommit: [
+        # Blank is a path dependency that warns on compilation. Compiling the
+        # dependencies first keeps their warnings out of the warnings-as-errors
+        # step, which then covers only chathams's own code.
+        "deps.compile",
         "compile --warnings-as-errors",
         "deps.unlock --unused",
         "format --check-formatted",
