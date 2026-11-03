@@ -1,6 +1,6 @@
 defmodule Chathams.Accounts do
   @moduledoc """
-  The Accounts context: staff records and the CSV import.
+  The Accounts context: staff records, the CSV import and the Directory import.
 
   A staff member is never deleted once history points at them. Deactivation is
   the way to retire a staff member.
@@ -8,8 +8,9 @@ defmodule Chathams.Accounts do
 
   import Ecto.Query, warn: false
 
-  alias Chathams.Repo
   alias Chathams.Accounts.Staff
+  alias Chathams.Directory.Entry
+  alias Chathams.Repo
 
   @doc """
   Returns the list of staff, ordered by last name, with the full name filled.
@@ -132,6 +133,63 @@ defmodule Chathams.Accounts do
     with {:ok, rows} <- decode_csv(csv),
          {:ok, changesets} <- validate_rows(rows) do
       insert_rows(changesets)
+    end
+  end
+
+  @doc """
+  Imports several Directory entries at once.
+
+  Each entry's sid, first name, last name and email are copied onto the staff
+  record and the "not in Directory" mark is cleared. When a hand-created staff
+  member already has that sid, that record is linked and updated instead of
+  inserting a duplicate. An sid that is already in the Directory is skipped, so
+  the caller can report it.
+
+  Returns a summary with the new staff in `:imported`, the linked staff in
+  `:linked`, the sids already in the Directory in `:skipped`, and any entries
+  the staff validations refused as `{sid, changeset}` in `:errors`.
+  """
+  @type directory_import_summary :: %{
+          imported: [Staff.t()],
+          linked: [Staff.t()],
+          skipped: [String.t()],
+          errors: [{String.t(), Ecto.Changeset.t()}]
+        }
+
+  @spec import_directory_staff([Entry.t()]) :: directory_import_summary()
+  def import_directory_staff(entries) when is_list(entries) do
+    Enum.reduce(entries, %{imported: [], linked: [], skipped: [], errors: []}, &import_entry/2)
+  end
+
+  defp import_entry(%Entry{} = entry, summary) do
+    sid = Staff.normalize_sid(entry.sid)
+
+    attrs = %{
+      sid: sid,
+      first_name: entry.first_name,
+      last_name: entry.last_name,
+      email: entry.email,
+      not_in_directory: false
+    }
+
+    case Repo.get(Staff, sid) do
+      nil -> create_imported(attrs, summary)
+      %Staff{not_in_directory: true} = staff -> link_imported(staff, attrs, summary)
+      %Staff{} -> %{summary | skipped: summary.skipped ++ [sid]}
+    end
+  end
+
+  defp create_imported(attrs, summary) do
+    case create_staff(attrs) do
+      {:ok, staff} -> %{summary | imported: summary.imported ++ [staff]}
+      {:error, changeset} -> %{summary | errors: summary.errors ++ [{attrs.sid, changeset}]}
+    end
+  end
+
+  defp link_imported(staff, attrs, summary) do
+    case update_staff(staff, attrs) do
+      {:ok, staff} -> %{summary | linked: summary.linked ++ [staff]}
+      {:error, changeset} -> %{summary | errors: summary.errors ++ [{attrs.sid, changeset}]}
     end
   end
 

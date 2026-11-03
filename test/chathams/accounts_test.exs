@@ -6,6 +6,7 @@ defmodule Chathams.AccountsTest do
   alias Chathams.Repo
 
   import Chathams.AccountsFixtures
+  import Chathams.DirectoryFixtures
 
   describe "staff" do
     @invalid_attrs %{sid: nil, first_name: nil, last_name: nil}
@@ -160,6 +161,98 @@ defmodule Chathams.AccountsTest do
 
       assert {:error, :has_history} = Accounts.delete_staff(staff)
       assert Accounts.get_staff!(staff.sid).sid == staff.sid
+    end
+  end
+
+  describe "import_directory_staff/1" do
+    setup do
+      start_supervised!(Chathams.Directory.InMemory)
+      :ok
+    end
+
+    test "copies the sid, first name, last name and email" do
+      entry =
+        entry_fixture(%{
+          sid: "IMP1234",
+          first_name: "Ada",
+          last_name: "Byron",
+          email: "ada.byron@example.com"
+        })
+
+      summary = Accounts.import_directory_staff([entry])
+
+      assert [%Staff{} = staff] = summary.imported
+      assert staff.sid == "IMP1234"
+      assert staff.first_name == "Ada"
+      assert staff.last_name == "Byron"
+      assert staff.email == "ada.byron@example.com"
+      refute staff.not_in_directory
+      assert summary.linked == []
+      assert summary.skipped == []
+      assert summary.errors == []
+    end
+
+    test "imports several entries in one call" do
+      first = entry_fixture(%{sid: "ONE0001"})
+      second = entry_fixture(%{sid: "TWO0002"})
+
+      summary = Accounts.import_directory_staff([first, second])
+
+      assert summary.imported |> Enum.map(& &1.sid) |> Enum.sort() == ["ONE0001", "TWO0002"]
+      assert Repo.aggregate(Staff, :count) == 2
+    end
+
+    test "links a staff member marked not in Directory and clears the mark" do
+      existing = staff_fixture(%{sid: "LNK1234", first_name: "Hand", last_name: "Made"})
+      assert existing.not_in_directory
+
+      entry =
+        entry_fixture(%{
+          sid: "LNK1234",
+          first_name: "Ada",
+          last_name: "Byron",
+          email: "ada.byron@example.com"
+        })
+
+      summary = Accounts.import_directory_staff([entry])
+
+      assert summary.imported == []
+      assert [linked] = summary.linked
+      assert linked.sid == "LNK1234"
+      assert linked.first_name == "Ada"
+      assert linked.last_name == "Byron"
+      assert linked.email == "ada.byron@example.com"
+      refute linked.not_in_directory
+      assert Repo.aggregate(Staff, :count) == 1
+    end
+
+    test "skips an sid that is already in the Directory" do
+      staff = staff_fixture(%{sid: "SKP1234", first_name: "Keep"})
+      {:ok, _staff} = Accounts.update_staff(staff, %{not_in_directory: false})
+
+      entry = entry_fixture(%{sid: "SKP1234", first_name: "Changed"})
+
+      summary = Accounts.import_directory_staff([entry])
+
+      assert summary.imported == []
+      assert summary.linked == []
+      assert summary.skipped == ["SKP1234"]
+      assert Accounts.get_staff!("SKP1234").first_name == "Keep"
+      assert Repo.aggregate(Staff, :count) == 1
+    end
+
+    test "matches an existing sid whatever the Directory entry's case" do
+      staff = staff_fixture(%{sid: "CSE1234"})
+      assert staff.not_in_directory
+
+      entry = entry_fixture(%{sid: "cse1234"})
+
+      summary = Accounts.import_directory_staff([entry])
+
+      assert [linked] = summary.linked
+      assert linked.sid == "CSE1234"
+      refute linked.not_in_directory
+      assert Repo.aggregate(Staff, :count) == 1
     end
   end
 

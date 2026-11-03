@@ -61,6 +61,13 @@ defmodule Chathams.Accounts.Staff do
     |> unique_constraint(:sid, name: :staff_pkey)
   end
 
-  defp normalize_sid(sid) when is_binary(sid), do: sid |> String.trim() |> String.upcase()
-  defp normalize_sid(sid), do: sid
+  @doc """
+  Normalises an sid to the stored form: trimmed and in capitals.
+
+  The Directory import uses this before looking a staff member up, so a
+  lowercase Directory value finds the stored record.
+  """
+  @spec normalize_sid(String.t() | nil) :: String.t() | nil
+  def normalize_sid(sid) when is_binary(sid), do: sid |> String.trim() |> String.upcase()
+  def normalize_sid(sid), do: sid
 end

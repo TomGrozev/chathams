@@ -55,6 +55,17 @@ if config_env() == :prod do
 
   host = System.get_env("PHX_HOST") || "example.com"
 
+  # The Directory sid attribute is one deploy setting. `Chathams.Directory` is
+  # its only reader, and sign-in must use it for Blank's identity field too.
+  config :chathams, Chathams.Directory,
+    sid_attribute: System.get_env("DIRECTORY_SID_ATTRIBUTE", "sAMAccountName"),
+    host: System.get_env("LDAP_HOST", "localhost"),
+    port: String.to_integer(System.get_env("LDAP_PORT", "636")),
+    base_dn: System.get_env("LDAP_BASE_DN", ""),
+    bind_dn: System.get_env("LDAP_BIND_DN", ""),
+    bind_password: System.get_env("LDAP_BIND_PASSWORD", ""),
+    ca_file: System.get_env("LDAP_CA_FILE")
+
   config :chathams, :dns_cluster_query, System.get_env("DNS_CLUSTER_QUERY")
 
   config :chathams, ChathamsWeb.Endpoint,

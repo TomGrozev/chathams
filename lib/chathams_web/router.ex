@@ -35,6 +35,7 @@ defmodule ChathamsWeb.Router do
   end
 
   blank_admin "/admin" do
+    live "/directory", ChathamsWeb.Admin.DirectoryLive, :index
     admin_page("/staff", ChathamsWeb.Admin.StaffLive)
     admin_page("/settings/chathams", ChathamsWeb.Admin.SettingsLive)
     admin_page("/products", ChathamsWeb.Admin.ProductsLive)

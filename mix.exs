@@ -21,7 +21,7 @@ defmodule Chathams.MixProject do
   def application do
     [
       mod: {Chathams.Application, []},
-      extra_applications: [:logger, :runtime_tools]
+      extra_applications: [:logger, :runtime_tools, :ssl, :eldap]
     ]
   end
 

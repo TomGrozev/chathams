@@ -23,6 +23,9 @@ config :chathams, ChathamsWeb.Endpoint,
 # In test we don't send emails
 config :chathams, Chathams.Mailer, adapter: Swoosh.Adapters.Test
 
+# The test adapter holds Directory entries in memory.
+config :chathams, Chathams.Directory, adapter: Chathams.Directory.InMemory
+
 # Disable swoosh api client as it is only required for production adapters
 config :swoosh, :api_client, false
 

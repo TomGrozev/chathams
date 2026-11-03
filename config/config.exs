@@ -16,6 +16,18 @@ config :blank,
   repo: Chathams.Repo,
   use_local_timezone: true
 
+# The Directory. The sid attribute is one deploy setting; `Chathams.Directory`
+# is the only reader of it. Test config swaps the adapter for the in-memory one.
+config :chathams, Chathams.Directory,
+  adapter: Chathams.Directory.Ldap,
+  sid_attribute: "sAMAccountName",
+  host: "localhost",
+  port: 636,
+  base_dn: "",
+  bind_dn: "",
+  bind_password: "",
+  ca_file: nil
+
 # Configure the endpoint
 config :chathams, ChathamsWeb.Endpoint,
   url: [host: "localhost"],
