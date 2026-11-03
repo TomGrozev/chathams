@@ -1,0 +1,103 @@
+defmodule ChathamsWeb.Admin.SheetPrintLiveTest do
+  # Not async: the shared DB sandbox lets the LiveView process read through the
+  # same connection as the test.
+  use ChathamsWeb.ConnCase, async: false
+
+  import Phoenix.LiveViewTest
+
+  alias Chathams.Accounts
+  alias Chathams.AccountsFixtures
+  alias Chathams.Repo
+  alias Chathams.Settings
+
+  @print_path "/admin/sheets/print"
+
+  setup %{conn: conn} do
+    {:ok, conn, user} = log_in_admin(conn)
+    {:ok, conn: conn, user: user}
+  end
+
+  test "shows one page per eight staff plus the requested blank sheets", %{conn: conn} do
+    for n <- 1..9 do
+      AccountsFixtures.staff_fixture(%{
+        first_name: "First#{n}",
+        last_name: "Last#{n}",
+        sid: "SHT#{String.pad_leading(Integer.to_string(n), 4, "0")}"
+      })
+    end
+
+    {:ok, view, html} = live(conn, @print_path)
+
+    assert page_count(html) == 2
+
+    html =
+      view
+      |> form("#sheet-print-form", print: %{extra_blank_sheets: 2})
+      |> render_change()
+
+    assert page_count(html) == 4
+
+    view |> element("#print-sheets") |> render_click()
+    assert has_element?(view, "#ledger-sheet-print")
+  end
+
+  test "prints each staff row with its sid QR code and blank rows with seven sid cells", %{
+    conn: conn
+  } do
+    AccountsFixtures.staff_fixture(%{first_name: "Ada", last_name: "Lovelace", sid: "ABC1234"})
+
+    {:ok, view, _html} = live(conn, @print_path)
+    html = render(view)
+
+    assert html =~ ~s(data-sid="ABC1234")
+    assert Regex.scan(~r/data-kind="qr_code"/, html) |> length() == 1
+    assert Regex.scan(~r/data-kind="sid_cell"/, html) |> length() == 49
+  end
+
+  test "prints the sheet text from settings", %{conn: conn} do
+    AccountsFixtures.staff_fixture()
+
+    Settings.ensure_exists!()
+    |> Ecto.Changeset.change(sheet_title: "Shop ledger")
+    |> Repo.update!()
+
+    {:ok, view, _html} = live(conn, @print_path)
+
+    assert render(view) =~ "Shop ledger"
+  end
+
+  test "orders the printed rows by last name", %{conn: conn} do
+    AccountsFixtures.staff_fixture(%{first_name: "Zoe", last_name: "Adams", sid: "ORD0001"})
+    AccountsFixtures.staff_fixture(%{first_name: "Ada", last_name: "Baker", sid: "ORD0002"})
+
+    {:ok, view, _html} = live(conn, @print_path)
+    html = render(view)
+
+    assert position(html, "ORD0001") < position(html, "ORD0002")
+    assert Accounts.list_staff() |> Enum.map(& &1.last_name) == ["Adams", "Baker"]
+  end
+
+  defp page_count(html), do: Regex.scan(~r/data-page/, html) |> length()
+
+  defp position(html, text) do
+    {index, _length} = :binary.match(html, text)
+    index
+  end
+
+  defp log_in_admin(conn) do
+    email = "admin-#{System.unique_integer([:positive])}@example.com"
+
+    {:ok, user} =
+      Blank.Accounts.register_user(%{email: email, password: "Str0ng!Passw0rd"})
+
+    {:ok, user} =
+      user
+      |> Ecto.Changeset.change(roles: [:system_admin])
+      |> Repo.update()
+
+    token = Blank.Accounts.generate_user_session_token(user)
+
+    conn = Plug.Test.init_test_session(conn, %{"user_token" => token})
+    {:ok, conn, user}
+  end
+end

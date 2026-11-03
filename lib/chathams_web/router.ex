@@ -38,6 +38,7 @@ defmodule ChathamsWeb.Router do
     live "/directory", ChathamsWeb.Admin.DirectoryLive, :index
     admin_page("/staff", ChathamsWeb.Admin.StaffLive)
     admin_page("/settings/chathams", ChathamsWeb.Admin.SettingsLive)
+    live "/sheets/print", ChathamsWeb.Admin.SheetPrintLive, :index
     admin_page("/products", ChathamsWeb.Admin.ProductsLive)
 
     live("/poster", ChathamsWeb.Admin.PosterLive, :poster)

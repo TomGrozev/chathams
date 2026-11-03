@@ -53,6 +53,24 @@ defmodule ChathamsWeb.Admin.SettingsLiveTest do
       assert Settings.get(:review_threshold) == 0.9
     end
 
+    test "shows the ledger sheet preview on the sheet text settings page", %{conn: conn} do
+      {:ok, view, _html} = live(conn, @edit_path)
+
+      assert has_element?(view, "#sheet-preview")
+      assert has_element?(view, "#settings-sheet-preview")
+      assert render(view) =~ "Chathams ledger"
+    end
+
+    test "the preview follows the text typed into the form", %{conn: conn} do
+      {:ok, view, _html} = live(conn, @edit_path)
+
+      view
+      |> form("#settings-form", item_params: %{sheet_title: "Edited ledger"})
+      |> render_change()
+
+      assert render(view) =~ "Edited ledger"
+    end
+
     test "each saved change writes a Blank audit log entry", %{conn: conn, user: user} do
       {:ok, view, _html} = live(conn, @edit_path)
 

@@ -68,6 +68,7 @@ defmodule Chathams.MixProject do
       {:dns_cluster, "~> 0.2.0"},
       {:bandit, "~> 1.5"},
       {:blank, path: "../blank"},
+      {:eqrcode, "~> 0.2"},
       {:image, "~> 0.62"},
       {:evision, "~> 0.2"},
       {:pdfium, "~> 0.1"},

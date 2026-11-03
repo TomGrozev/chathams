@@ -1,8 +1,10 @@
 defmodule ChathamsWeb.Admin.SettingsLive do
   @moduledoc false
 
+  alias Chathams.Accounts
   alias Chathams.Settings
   alias Chathams.Settings.Setting
+  alias Chathams.Sheet
 
   use Blank.AdminPage,
     schema: Setting,
@@ -60,6 +62,62 @@ defmodule ChathamsWeb.Admin.SettingsLive do
       :sheet_footer_line_2,
       :sheet_portal_address
     ]
+
+  defoverridable render: 1
+
+  @impl Phoenix.LiveView
+  def render(%{live_action: :edit} = assigns) do
+    assigns =
+      assigns
+      |> assign(:preview_settings, preview_settings(assigns))
+      |> assign(:preview_pages, preview_pages())
+
+    ~H"""
+    {Blank.AdminPage.admin_edit(assigns)}
+
+    <section id="sheet-preview" class="mt-8">
+      <.header>
+        Ledger sheet preview
+        <:subtitle>The sheet as it will print with the text above.</:subtitle>
+      </.header>
+      <div class="ledger-preview">
+        <ChathamsWeb.SheetComponents.ledger_sheet
+          pages={@preview_pages}
+          settings={@preview_settings}
+          id="settings-sheet-preview"
+        />
+      </div>
+    </section>
+    """
+  end
+
+  def render(assigns), do: Blank.AdminPage.render(assigns)
+
+  defp preview_pages do
+    pages =
+      Accounts.list_staff()
+      |> Sheet.pages(extra_blank_sheets: 1)
+
+    [List.first(pages)]
+  end
+
+  defp preview_settings(assigns) do
+    params =
+      case assigns[:form] do
+        %Phoenix.HTML.Form{params: %{"item_params" => params}} -> params
+        _ -> %{}
+      end
+
+    overrides =
+      for {key, value} <- params,
+          String.starts_with?(key, "sheet_"),
+          into: %{} do
+        {String.to_existing_atom(key), value}
+      end
+
+    base = assigns[:item] || Settings.default()
+    struct(Setting, Map.merge(Map.from_struct(base), overrides))
+  end
 
   @impl Blank.AdminPage
   def admin_hook(:mount, _params, socket) do
