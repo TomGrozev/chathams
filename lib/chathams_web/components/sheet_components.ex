@@ -29,7 +29,7 @@ defmodule ChathamsWeb.SheetComponents do
         .ledger-text { position: absolute; overflow: hidden; }
         .ledger-title { font-size: 19pt; font-weight: 700; line-height: 1; }
         .ledger-tagline { font-size: 9pt; line-height: 1.2; }
-        .ledger-instruction { font-size: 9pt; line-height: 1.2; }
+        .ledger-instruction { font-size: 8pt; line-height: 1.2; }
         .ledger-instruction-lead { font-weight: 700; }
         .ledger-column-heading { font-size: 8pt; font-weight: 700; line-height: 1; white-space: nowrap; }
         .ledger-name { font-size: 11pt; font-weight: 700; line-height: 1.15; }
