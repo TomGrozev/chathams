@@ -7,6 +7,10 @@
 # General application configuration
 import Config
 
+# IANA time zones. TIME_ZONE in config/runtime.exs selects the zone that
+# reminders and other scheduled work run in.
+config :elixir, :time_zone_database, Tz.TimeZoneDatabase
+
 config :chathams,
   ecto_repos: [Chathams.Repo],
   generators: [timestamp_type: :utc_datetime]

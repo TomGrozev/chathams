@@ -14,8 +14,7 @@ import Config
 #
 #     PHX_SERVER=true bin/chathams start
 #
-# Alternatively, you can use `mix phx.gen.release` to generate a `bin/server`
-# script that automatically sets the env var above.
+# The Docker image sets it for you.
 if System.get_env("PHX_SERVER") do
   config :chathams, ChathamsWeb.Endpoint, server: true
 end
@@ -24,108 +23,183 @@ config :chathams, ChathamsWeb.Endpoint,
   http: [port: String.to_integer(System.get_env("PORT", "4000"))]
 
 if config_env() == :prod do
-  database_url =
-    System.get_env("DATABASE_URL") ||
-      raise """
-      environment variable DATABASE_URL is missing.
-      For example: ecto://USER:PASS@HOST/DATABASE
-      """
+  # Every production value is read here and nowhere else. A value that the
+  # deployment must supply calls required_env/1, which raises with the
+  # variable name. A value with a safe default calls optional_env/2, and the
+  # default is written next to the process env var in the comments below.
+  required_env = fn name ->
+    case System.get_env(name) do
+      nil ->
+        raise """
+        environment variable #{name} is missing.
+        See README.md, section "Deploy", for the full environment contract.
+        """
 
-  maybe_ipv6 = if System.get_env("ECTO_IPV6") in ~w(true 1), do: [:inet6], else: []
+      "" ->
+        raise """
+        environment variable #{name} is empty.
+        See README.md, section "Deploy", for the full environment contract.
+        """
 
+      value ->
+        value
+    end
+  end
+
+  optional_env = fn name, default ->
+    case System.get_env(name) do
+      nil -> default
+      "" -> default
+      value -> value
+    end
+  end
+
+  # ## Database
+  #
+  # DATABASE_URL is required, for example
+  # ecto://USER:PASS@HOST/DATABASE
+  # POOL_SIZE defaults to 10. ECTO_IPV6=true adds :inet6 to the socket options.
   config :chathams, Chathams.Repo,
-    # ssl: true,
-    url: database_url,
-    pool_size: String.to_integer(System.get_env("POOL_SIZE") || "10"),
-    # For machines with several cores, consider starting multiple pools of `pool_size`
-    # pool_count: 4,
-    socket_options: maybe_ipv6
+    url: required_env.("DATABASE_URL"),
+    pool_size: String.to_integer(optional_env.("POOL_SIZE", "10")),
+    socket_options: if(System.get_env("ECTO_IPV6") in ~w(true 1), do: [:inet6], else: [])
 
-  # The secret key base is used to sign/encrypt cookies and other secrets.
-  # A default value is used in config/dev.exs and config/test.exs but you
-  # want to use a different value for prod and you most likely don't want
-  # to check this value into version control, so we use an environment
-  # variable instead.
-  secret_key_base =
-    System.get_env("SECRET_KEY_BASE") ||
-      raise """
-      environment variable SECRET_KEY_BASE is missing.
-      You can generate one by calling: mix phx.gen.secret
-      """
+  # The secret key base signs cookies and other secrets. Generate one with
+  # `mix phx.gen.secret`. It is required.
+  secret_key_base = required_env.("SECRET_KEY_BASE")
 
-  host = System.get_env("PHX_HOST") || "example.com"
+  # The public host name used in generated URLs. It is required.
+  host = required_env.("PHX_HOST")
 
-  # The Directory sid attribute is one deploy setting. `Chathams.Directory` is
-  # its only reader, and sign-in must use it for Blank's identity field too.
+  # ## Time zone
+  #
+  # TIME_ZONE defaults to Etc/UTC. Reminders and other scheduled work use it,
+  # and Elixir uses it for time zone conversion (`Tz.TimeZoneDatabase` is set
+  # in config/config.exs). Use an IANA name such as Europe/London.
+  config :chathams, :time_zone, optional_env.("TIME_ZONE", "Etc/UTC")
+
+  # ## Directory
+  #
+  # The sid attribute is the one deploy setting shared by the Directory and
+  # sign-in. It defaults to sAMAccountName. LDAP_HOST, LDAP_BASE_DN,
+  # LDAP_BIND_DN, LDAP_BIND_PASSWORD and LDAP_CA_FILE are required because the
+  # Directory is the source of staff identity in production. LDAP_PORT
+  # defaults to 636 (LDAPS).
+  sid_attribute = optional_env.("DIRECTORY_SID_ATTRIBUTE", "sAMAccountName")
+
   config :chathams, Chathams.Directory,
-    sid_attribute: System.get_env("DIRECTORY_SID_ATTRIBUTE", "sAMAccountName"),
-    host: System.get_env("LDAP_HOST", "localhost"),
-    port: String.to_integer(System.get_env("LDAP_PORT", "636")),
-    base_dn: System.get_env("LDAP_BASE_DN", ""),
-    bind_dn: System.get_env("LDAP_BIND_DN", ""),
-    bind_password: System.get_env("LDAP_BIND_PASSWORD", ""),
-    ca_file: System.get_env("LDAP_CA_FILE")
+    adapter: Chathams.Directory.Ldap,
+    sid_attribute: sid_attribute,
+    host: required_env.("LDAP_HOST"),
+    port: String.to_integer(optional_env.("LDAP_PORT", "636")),
+    base_dn: required_env.("LDAP_BASE_DN"),
+    bind_dn: required_env.("LDAP_BIND_DN"),
+    bind_password: required_env.("LDAP_BIND_PASSWORD"),
+    ca_file: required_env.("LDAP_CA_FILE")
+
+  # ## AD FS
+  #
+  # AD FS is optional as a group: leave ADFS_ISSUER unset to deploy with local
+  # password bootstrap only. When ADFS_ISSUER is set, ADFS_CLIENT_ID and
+  # ADFS_CLIENT_SECRET are required. ADFS_SCOPES defaults to
+  # "openid profile email". uid_field follows the Directory sid attribute so
+  # sign-in and the Directory cannot disagree. The sign-in ticket wires these
+  # values into the ueberauth_oidcc provider.
+  case System.get_env("ADFS_ISSUER") do
+    nil ->
+      config :chathams, :adfs, issuer: nil
+
+    "" ->
+      config :chathams, :adfs, issuer: nil
+
+    issuer ->
+      config :chathams, :adfs,
+        issuer: issuer,
+        client_id: required_env.("ADFS_CLIENT_ID"),
+        client_secret: required_env.("ADFS_CLIENT_SECRET"),
+        uid_field: sid_attribute,
+        scopes:
+          optional_env.("ADFS_SCOPES", "openid profile email")
+          |> String.split(~r/\s+/, trim: true)
+  end
+
+  # ## Mail
+  #
+  # MAIL_ADAPTER selects the Swoosh adapter: "smtp" (default) or "local"
+  # (in-memory, for a staging host with no relay). SMTP_RELAY is required for
+  # smtp. SMTP_PORT defaults to 587, SMTP_TLS to "if_available" and SMTP_AUTH
+  # to "always" when a username is set, otherwise "never". SMTP_USERNAME and
+  # SMTP_PASSWORD are optional unless the relay requires authentication.
+  mail_adapter =
+    case optional_env.("MAIL_ADAPTER", "smtp") do
+      "smtp" ->
+        Swoosh.Adapters.SMTP
+
+      "local" ->
+        Swoosh.Adapters.Local
+
+      other ->
+        raise """
+        environment variable MAIL_ADAPTER must be "smtp" or "local", got: #{inspect(other)}
+        """
+    end
+
+  smtp_username = System.get_env("SMTP_USERNAME")
+  smtp_password = System.get_env("SMTP_PASSWORD")
+
+  config :chathams, Chathams.Mailer,
+    adapter: mail_adapter,
+    relay: if(mail_adapter == Swoosh.Adapters.SMTP, do: required_env.("SMTP_RELAY")),
+    port: String.to_integer(optional_env.("SMTP_PORT", "587")),
+    username: smtp_username,
+    password: smtp_password,
+    tls: String.to_atom(optional_env.("SMTP_TLS", "if_available")),
+    auth:
+      String.to_atom(optional_env.("SMTP_AUTH", if(smtp_username, do: "always", else: "never")))
+
+  # ## Scan file storage
+  #
+  # STORAGE_BACKEND selects the storage adapter: "local" (default) or "s3".
+  # Local disk uses STORAGE_PATH, default /data/storage (the image creates that
+  # directory on a volume). S3 requires STORAGE_BUCKET, STORAGE_ACCESS_KEY_ID
+  # and STORAGE_SECRET_ACCESS_KEY. STORAGE_REGION defaults to us-east-1 and
+  # STORAGE_ENDPOINT defaults to nil (AWS S3); set it for an S3-compatible
+  # service. The adapters themselves are the scan upload ticket's work.
+  case optional_env.("STORAGE_BACKEND", "local") do
+    "local" ->
+      config :chathams, Chathams.Storage,
+        adapter: Chathams.Storage.Local,
+        root: optional_env.("STORAGE_PATH", "/data/storage")
+
+    "s3" ->
+      config :chathams, Chathams.Storage,
+        adapter: Chathams.Storage.S3,
+        bucket: required_env.("STORAGE_BUCKET"),
+        region: optional_env.("STORAGE_REGION", "us-east-1"),
+        endpoint: System.get_env("STORAGE_ENDPOINT"),
+        access_key_id: required_env.("STORAGE_ACCESS_KEY_ID"),
+        secret_access_key: required_env.("STORAGE_SECRET_ACCESS_KEY")
+
+    other ->
+      raise """
+      environment variable STORAGE_BACKEND must be "local" or "s3", got: #{inspect(other)}
+      """
+  end
+
+  # ## Background jobs
+  #
+  # Oban owns background work. The queues, cron entries and reminder schedule
+  # belong to the tickets that add those jobs; this fixes the repo and the
+  # configured time zone they run in.
+  config :chathams, Oban, repo: Chathams.Repo, timezone: optional_env.("TIME_ZONE", "Etc/UTC")
 
   config :chathams, :dns_cluster_query, System.get_env("DNS_CLUSTER_QUERY")
 
   config :chathams, ChathamsWeb.Endpoint,
     url: [host: host, port: 443, scheme: "https"],
     http: [
-      # Enable IPv6 and bind on all interfaces.
-      # Set it to  {0, 0, 0, 0, 0, 0, 0, 1} for local network only access.
-      # See the documentation on https://hexdocs.pm/bandit/Bandit.html#t:options/0
-      # for details about using IPv6 vs IPv4 and loopback vs public addresses.
+      # Bind on all interfaces inside the container.
       ip: {0, 0, 0, 0, 0, 0, 0, 0}
     ],
     secret_key_base: secret_key_base
-
-  # ## SSL Support
-  #
-  # To get SSL working, you will need to add the `https` key
-  # to your endpoint configuration:
-  #
-  #     config :chathams, ChathamsWeb.Endpoint,
-  #       https: [
-  #         ...,
-  #         port: 443,
-  #         cipher_suite: :strong,
-  #         keyfile: System.get_env("SOME_APP_SSL_KEY_PATH"),
-  #         certfile: System.get_env("SOME_APP_SSL_CERT_PATH")
-  #       ]
-  #
-  # The `cipher_suite` is set to `:strong` to support only the
-  # latest and more secure SSL ciphers. This means old browsers
-  # and clients may not be supported. You can set it to
-  # `:compatible` for wider support.
-  #
-  # `:keyfile` and `:certfile` expect an absolute path to the key
-  # and cert in disk or a relative path inside priv, for example
-  # "priv/ssl/server.key". For all supported SSL configuration
-  # options, see https://hexdocs.pm/plug/Plug.SSL.html#configure/1
-  #
-  # We also recommend setting `force_ssl` in your config/prod.exs,
-  # ensuring no data is ever sent via http, always redirecting to https:
-  #
-  #     config :chathams, ChathamsWeb.Endpoint,
-  #       force_ssl: [hsts: true]
-  #
-  # Check `Plug.SSL` for all available options in `force_ssl`.
-
-  # ## Configuring the mailer
-  #
-  # In production you need to configure the mailer to use a different adapter.
-  # Here is an example configuration for Mailgun:
-  #
-  #     config :chathams, Chathams.Mailer,
-  #       adapter: Swoosh.Adapters.Mailgun,
-  #       api_key: System.get_env("MAILGUN_API_KEY"),
-  #       domain: System.get_env("MAILGUN_DOMAIN")
-  #
-  # Most non-SMTP adapters require an API client. Swoosh supports Req, Hackney,
-  # and Finch out-of-the-box. This configuration is typically done at
-  # compile-time in your config/prod.exs:
-  #
-  #     config :swoosh, :api_client, Swoosh.ApiClient.Req
-  #
-  # See https://hexdocs.pm/swoosh/Swoosh.html#module-installation for details.
 end

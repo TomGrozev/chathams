@@ -9,6 +9,52 @@ Now you can visit [`localhost:4000`](http://localhost:4000) from your browser.
 
 Ready to run in production? Please [check our deployment guides](https://hexdocs.pm/phoenix/deployment.html).
 
+## Deploy
+
+The release image is built from `Dockerfile` and published to
+`ghcr.io/tomgrozev/chathams` by `.github/workflows/publish-image.yml` on a push
+to `master`, on a `v*` tag, or by hand. Build it locally with the Blank path
+dependency as a named build context:
+
+```
+docker buildx build --build-context blank=../blank -t chathams .
+```
+
+Run it on a CPU-only host with Postgres reachable through `DATABASE_URL` and a
+volume for scan files:
+
+```
+docker run -p 4000:4000 -v chathams-data:/data \
+  -e DATABASE_URL=ecto://user:pass@host/chathams \
+  -e SECRET_KEY_BASE="$(mix phx.gen.secret)" \
+  -e PHX_HOST=chathams.example.com \
+  -e LDAP_HOST=directory.example.com \
+  -e LDAP_BASE_DN="DC=example,DC=com" \
+  -e LDAP_BIND_DN="CN=chathams,OU=Service,DC=example,DC=com" \
+  -e LDAP_BIND_PASSWORD=... \
+  -e LDAP_CA_FILE=/run/secrets/directory-ca.pem \
+  -e SMTP_RELAY=smtp.example.com \
+  ghcr.io/tomgrozev/chathams:latest
+```
+
+Secrets belong in the host's environment or secret store, never in the image.
+The full contract lives in `config/runtime.exs`; the non-obvious parts are:
+
+- `PHX_HOST` is the public host name in links and emails. The container expects
+  TLS to terminate in front of it and generates `https` URLs.
+- `TIME_ZONE` (default `Etc/UTC`) is the IANA zone for reminders and other
+  scheduled work.
+- `DIRECTORY_SID_ATTRIBUTE` (default `sAMAccountName`) is read once and used
+  for both the Directory search and sign-in.
+- AD FS is optional as a group: leave `ADFS_ISSUER` unset for local password
+  bootstrap, or set it with `ADFS_CLIENT_ID` and `ADFS_CLIENT_SECRET`.
+- `MAIL_ADAPTER` defaults to `smtp`, which needs `SMTP_RELAY`. `local` keeps
+  mail in memory for a staging host.
+- `STORAGE_BACKEND` defaults to `local`, which writes scans under
+  `STORAGE_PATH` (default `/data/storage`). Set it to `s3` with
+  `STORAGE_BUCKET`, `STORAGE_ACCESS_KEY_ID`, `STORAGE_SECRET_ACCESS_KEY` and,
+  if the service is not AWS, `STORAGE_ENDPOINT` and `STORAGE_REGION`.
+
 ## Learn more
 
 * Official website: https://www.phoenixframework.org/
