@@ -201,6 +201,261 @@ defmodule Chathams.LedgerTest do
     end
   end
 
+  describe "duplicate detection" do
+    test "flags a page that matches an earlier page in the same scan" do
+      staff = staff_fixture()
+      row = printed_row(1, staff.sid, boxes: three_price_boxes())
+
+      assert {:ok, scan} = Ledger.ingest_scan(scan_with([page(1, [row]), page(2, [row])]))
+
+      assert [%Flag{kind: :duplicate_page, page: page, duplicate: duplicate}] =
+               Ledger.list_flags(scan)
+
+      assert page.number == 2
+      assert duplicate.match_share == 100
+      assert matching_page_number(scan, duplicate) == 1
+    end
+
+    test "does not flag an earlier page with fewer filled boxes than the minimum" do
+      staff = staff_fixture()
+
+      reads = [
+        page(1, [
+          printed_row(1, staff.sid, boxes: [price_box(1, "1.00"), price_box(2, "2.00")])
+        ])
+      ]
+
+      assert {:ok, _first} = Ledger.ingest_scan(scan_with(reads, %{original_file_name: "a.pdf"}))
+
+      assert {:ok, second} =
+               Ledger.ingest_scan(scan_with(reads, %{original_file_name: "b.pdf"}))
+
+      assert Ledger.list_flags(second) == []
+    end
+
+    test "flags at the match share and not below it" do
+      staff = staff_fixture()
+
+      five_boxes = [
+        price_box(1, "1.00"),
+        price_box(2, "2.00"),
+        price_box(3, "3.00"),
+        price_box(4, "4.00"),
+        price_box(5, "5.00")
+      ]
+
+      five = page(1, [printed_row(1, staff.sid, boxes: five_boxes)])
+      four = page(1, [printed_row(1, staff.sid, boxes: Enum.take(five_boxes, 4))])
+      three = page(1, [printed_row(1, staff.sid, boxes: Enum.take(five_boxes, 3))])
+
+      assert {:ok, _} = Ledger.ingest_scan(scan_with([five], %{original_file_name: "five.pdf"}))
+
+      assert {:ok, at_share} =
+               Ledger.ingest_scan(scan_with([four], %{original_file_name: "four.pdf"}))
+
+      assert [%Flag{kind: :duplicate_page, duplicate: duplicate}] =
+               Ledger.list_flags(at_share)
+
+      assert duplicate.match_share == 80
+
+      assert {:ok, below_share} =
+               Ledger.ingest_scan(scan_with([three], %{original_file_name: "three.pdf"}))
+
+      assert Ledger.list_flags(below_share) == []
+    end
+
+    test "includes cash paid boxes in the fingerprint" do
+      staff = staff_fixture()
+
+      reads = [
+        page(1, [
+          printed_row(1, staff.sid,
+            boxes: [price_box(1, "1.00"), cash_box(1, "2.00"), cash_box(2, "3.00")]
+          )
+        ])
+      ]
+
+      assert {:ok, _} = Ledger.ingest_scan(scan_with(reads, %{original_file_name: "a.pdf"}))
+
+      assert {:ok, second} =
+               Ledger.ingest_scan(scan_with(reads, %{original_file_name: "b.pdf"}))
+
+      assert [%Flag{kind: :duplicate_page, duplicate: %{match_share: 100}}] =
+               Ledger.list_flags(second)
+    end
+
+    test "compares a posted page by its confirmed amount" do
+      staff = staff_fixture()
+
+      first_reads = [
+        page(1, [
+          printed_row(1, staff.sid,
+            boxes: [
+              price_box(1, "1.00", score: 0.4),
+              price_box(2, "2.00"),
+              price_box(3, "3.00")
+            ]
+          )
+        ])
+      ]
+
+      assert {:ok, first} = Ledger.ingest_scan(scan_with(first_reads))
+      assert [%Flag{box: box}] = Ledger.list_flags(first)
+      assert {:ok, _box} = Ledger.save_box_amount(first, box, "9.00")
+      assert {:ok, _posted} = Ledger.post_scan(first)
+
+      wrong = [
+        page(1, [
+          printed_row(1, staff.sid,
+            boxes: [price_box(1, "1.00"), price_box(2, "2.00"), price_box(3, "3.00")]
+          )
+        ])
+      ]
+
+      assert {:ok, no_match} =
+               Ledger.ingest_scan(scan_with(wrong, %{original_file_name: "wrong.pdf"}))
+
+      assert Ledger.list_flags(no_match) == []
+
+      right = [
+        page(1, [
+          printed_row(1, staff.sid,
+            boxes: [price_box(1, "9.00"), price_box(2, "2.00"), price_box(3, "3.00")]
+          )
+        ])
+      ]
+
+      assert {:ok, match} =
+               Ledger.ingest_scan(scan_with(right, %{original_file_name: "right.pdf"}))
+
+      assert [%Flag{kind: :duplicate_page, duplicate: duplicate}] = Ledger.list_flags(match)
+      assert duplicate.match_share == 100
+      assert matching_page_number(match, duplicate) == 1
+    end
+
+    test "kept duplicate pages both count in the balance" do
+      staff = staff_fixture()
+      reads = [page(1, [printed_row(1, staff.sid, boxes: three_price_boxes())])]
+
+      assert {:ok, first} = Ledger.ingest_scan(scan_with(reads, %{original_file_name: "a.pdf"}))
+      assert {:ok, second} = Ledger.ingest_scan(scan_with(reads, %{original_file_name: "b.pdf"}))
+
+      assert [%Flag{duplicate: duplicate}] = Ledger.list_flags(second)
+      assert {:ok, _} = Ledger.decide_duplicate(second, duplicate, :keep)
+
+      assert {:ok, _} = Ledger.post_scan(first)
+      assert {:ok, _} = Ledger.post_scan(second)
+
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("12.00"))
+    end
+
+    test "excluding a duplicate page closes the flag and drops it from the balance" do
+      staff = staff_fixture()
+      reads = [page(1, [printed_row(1, staff.sid, boxes: three_price_boxes())])]
+
+      assert {:ok, first} = Ledger.ingest_scan(scan_with(reads, %{original_file_name: "a.pdf"}))
+      assert {:ok, second} = Ledger.ingest_scan(scan_with(reads, %{original_file_name: "b.pdf"}))
+
+      assert [%Flag{duplicate: duplicate, page: page}] = Ledger.list_flags(second)
+      assert {:ok, _} = Ledger.decide_duplicate(second, duplicate, :exclude)
+
+      assert Ledger.list_flags(second) == []
+      excluded = Enum.find(Scans.get_scan_with_pages!(second.id).pages, &(&1.id == page.id))
+      assert excluded.excluded_at
+      assert excluded.exclusion_reason == "duplicate"
+
+      assert {:ok, _} = Ledger.post_scan(first)
+      assert {:ok, _} = Ledger.post_scan(second)
+
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("6.00"))
+    end
+
+    test "marks each earlier box as matching, differing or missing on this page" do
+      staff = staff_fixture()
+
+      earlier = [
+        page(1, [
+          printed_row(1, staff.sid,
+            boxes: [
+              price_box(1, "1.00"),
+              price_box(2, "2.00"),
+              price_box(3, "3.00"),
+              price_box(4, "4.00"),
+              price_box(5, "5.00")
+            ]
+          )
+        ])
+      ]
+
+      assert {:ok, _} =
+               Ledger.ingest_scan(scan_with(earlier, %{original_file_name: "earlier.pdf"}))
+
+      differing = [
+        page(1, [
+          printed_row(1, staff.sid,
+            boxes: [
+              price_box(1, "1.00"),
+              price_box(2, "2.00"),
+              price_box(3, "3.00"),
+              price_box(4, "4.00"),
+              price_box(5, "9.00")
+            ]
+          )
+        ])
+      ]
+
+      assert {:ok, scan} =
+               Ledger.ingest_scan(scan_with(differing, %{original_file_name: "differing.pdf"}))
+
+      assert [%Flag{duplicate: duplicate}] = Ledger.list_flags(scan)
+
+      comparison = Ledger.duplicate_comparison(duplicate)
+
+      assert comparison.match_share == 80
+      assert comparison.sample_count == 5
+      assert comparison.matched == 4
+      assert comparison.matching_page.number == 1
+      assert comparison.page.number == 1
+
+      assert comparison.earlier_marks == %{
+               {1, :price_box, 1} => :match,
+               {1, :price_box, 2} => :match,
+               {1, :price_box, 3} => :match,
+               {1, :price_box, 4} => :match,
+               {1, :price_box, 5} => :differs
+             }
+
+      assert comparison.current_marks == %{
+               {1, :price_box, 1} => :match,
+               {1, :price_box, 2} => :match,
+               {1, :price_box, 3} => :match,
+               {1, :price_box, 4} => :match,
+               {1, :price_box, 5} => :differs
+             }
+
+      shorter = [
+        page(1, [
+          printed_row(1, staff.sid,
+            boxes: [
+              price_box(1, "1.00"),
+              price_box(2, "2.00"),
+              price_box(3, "3.00"),
+              price_box(4, "4.00")
+            ]
+          )
+        ])
+      ]
+
+      assert {:ok, shorter_scan} =
+               Ledger.ingest_scan(scan_with(shorter, %{original_file_name: "shorter.pdf"}))
+
+      assert [%Flag{duplicate: shorter_duplicate} | _] = Ledger.list_flags(shorter_scan)
+
+      assert Ledger.duplicate_comparison(shorter_duplicate).earlier_marks[{1, :price_box, 5}] ==
+               :missing
+    end
+  end
+
   describe "box decisions" do
     test "confirm, save, empty and unreadable" do
       staff = staff_fixture()
@@ -510,6 +765,14 @@ defmodule Chathams.LedgerTest do
   end
 
   ## Page read helpers
+
+  defp three_price_boxes do
+    [price_box(1, "1.00"), price_box(2, "2.00"), price_box(3, "3.00")]
+  end
+
+  defp matching_page_number(_scan, %{matching_page_id: id}) do
+    Repo.get!(Chathams.Scans.Page, id).number
+  end
 
   defp scan_with(reads, attrs \\ %{}) do
     scan = scan_fixture(attrs)

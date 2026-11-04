@@ -103,6 +103,39 @@ defmodule Chathams.Ledger do
 
   @type decision_error :: :posted | :not_found | Ecto.Changeset.t()
 
+  @typedoc """
+  One box position in a duplicate comparison: row number, box kind and box
+  number.
+  """
+  @type comparison_box_key :: {pos_integer(), :price_box | :cash_paid_box, pos_integer()}
+
+  @typedoc """
+  How an earlier page's filled box appears on the page being compared:
+
+    * `:match` — the same sid, box and amount appear on both pages.
+    * `:differs` — the box holds a different amount on this page.
+    * `:missing` — no box at that position on this page.
+  """
+  @type box_mark :: :match | :differs | :missing
+
+  @typedoc """
+  The two pages of a duplicate flag, ready for the compare view.
+
+  `earlier_marks` covers every filled box of the earlier page, keyed by its
+  position there. `current_marks` covers the boxes of this page that the
+  earlier page accounts for, so the view can mark both sides. Amounts and read
+  state come from the same fingerprint the match share used.
+  """
+  @type duplicate_comparison :: %{
+          page: Page.t(),
+          matching_page: Page.t(),
+          match_share: integer(),
+          matched: non_neg_integer(),
+          sample_count: non_neg_integer(),
+          earlier_marks: %{comparison_box_key() => box_mark()},
+          current_marks: %{comparison_box_key() => :match | :differs}
+        }
+
   @type exclusion_error :: decision_error() | :note_required
 
   @doc """
@@ -195,6 +228,38 @@ defmodule Chathams.Ledger do
     (page_flags ++ box_flags ++ sid_flags ++ duplicate_flags(scan))
     |> Enum.sort_by(fn {key, _flag} -> key end)
     |> Enum.map(&elem(&1, 1))
+  end
+
+  @doc """
+  Returns the two pages a duplicate flag joins, with the earlier page's boxes
+  marked on both sides for the compare view.
+
+  The marks use the same fingerprint as the match share: the earlier page's
+  filled boxes at its read amounts when it is in review, or at its confirmed
+  amounts when it is posted. `:match` means the same box, sid and amount is on
+  both pages; `:differs` means the box position holds another amount; and
+  `:missing` means the earlier box is not on this page.
+
+  `matched` and `sample_count` are the counts behind `match_share`.
+  """
+  @spec duplicate_comparison(DuplicateFlag.t()) :: duplicate_comparison()
+  def duplicate_comparison(%DuplicateFlag{} = duplicate) do
+    page = Repo.get!(Page, duplicate.page_id)
+    matching_page = Repo.get!(Page, duplicate.matching_page_id)
+
+    earlier = page_boxes(matching_page.id, fingerprint_mode(scan_status(matching_page.scan_id)))
+    current = page_boxes(page.id, fingerprint_mode(scan_status(page.scan_id)))
+    {earlier_marks, current_marks, matched} = mark_boxes(earlier, current)
+
+    %{
+      page: page,
+      matching_page: matching_page,
+      match_share: duplicate.match_share,
+      matched: matched,
+      sample_count: length(earlier),
+      earlier_marks: earlier_marks,
+      current_marks: current_marks
+    }
   end
 
   @doc """
@@ -820,7 +885,7 @@ defmodule Chathams.Ledger do
         if comparable?(scan, page, other) do
           earlier = fingerprint(other.id, fingerprint_mode(candidate.scan_status))
 
-          if length(earlier) >= minimum do
+          if earlier != [] and length(earlier) >= minimum do
             share = match_share(earlier, current)
 
             if share >= required_share do
@@ -863,16 +928,96 @@ defmodule Chathams.Ledger do
   defp fingerprint_mode(_status), do: :read
 
   defp fingerprint(page_id, mode) do
-    rows = Repo.all(from r in Row, where: r.page_id == ^page_id)
-    row_ids = Enum.map(rows, & &1.id)
-    row_sids = Map.new(rows, &{&1.id, &1.sid})
+    page_id
+    |> page_boxes(mode)
+    |> Enum.map(fn box -> {box.sid, box.kind, box.number, box.amount} end)
+  end
 
-    (boxes_for(Purchase, row_ids) ++ boxes_for(CashPaidBoxRead, row_ids))
-    |> Enum.map(fn box ->
-      kind = if match?(%Purchase{}, box), do: :price_box, else: :cash_paid_box
-      {row_sids[box.row_id], kind, box.number, amount_key(box, mode)}
+  # The page's filled boxes with the row they sit on. Duplicate detection and
+  # the compare view read this one list, so the share and the marks cannot
+  # disagree about which boxes count.
+  defp page_boxes(page_id, mode) do
+    rows = Repo.all(from r in Row, where: r.page_id == ^page_id, order_by: [r.number, r.id])
+    rows_by_id = Map.new(rows, &{&1.id, &1})
+
+    (boxes_for(Purchase, Map.keys(rows_by_id)) ++
+       boxes_for(CashPaidBoxRead, Map.keys(rows_by_id)))
+    |> Enum.flat_map(fn box ->
+      row = Map.fetch!(rows_by_id, box.row_id)
+
+      case amount_key(box, mode) do
+        nil ->
+          []
+
+        amount ->
+          [
+            %{
+              row: row.number,
+              sid: row.sid,
+              kind: box_kind(box),
+              number: box.number,
+              amount: amount
+            }
+          ]
+      end
     end)
-    |> Enum.reject(fn {_sid, _kind, _number, amount} -> is_nil(amount) end)
+    |> Enum.sort_by(&{&1.row, &1.kind, &1.number})
+  end
+
+  defp box_kind(%Purchase{}), do: :price_box
+  defp box_kind(%CashPaidBoxRead{}), do: :cash_paid_box
+
+  defp mark_boxes(earlier, current) do
+    {pairs, _left} =
+      Enum.map_reduce(earlier, current, fn earlier_box, available ->
+        case take_current(available, earlier_box) do
+          {mark, nil, available} -> {{mark, earlier_box, nil}, available}
+          {mark, current_box, available} -> {{mark, earlier_box, current_box}, available}
+        end
+      end)
+
+    earlier_marks = Map.new(pairs, fn {mark, earlier_box, _} -> {box_key(earlier_box), mark} end)
+
+    current_marks =
+      for {mark, _earlier, %{} = current_box} <- pairs, into: %{} do
+        {box_key(current_box), mark}
+      end
+
+    matched = Enum.count(pairs, fn {mark, _earlier, _current} -> mark == :match end)
+    {earlier_marks, current_marks, matched}
+  end
+
+  defp take_current(available, earlier_box) do
+    case Enum.find_index(available, &same_box?(&1, earlier_box)) do
+      nil ->
+        case Enum.find_index(available, &same_position?(&1, earlier_box)) do
+          nil ->
+            {:missing, nil, available}
+
+          index ->
+            {current_box, available} = List.pop_at(available, index)
+            {:differs, current_box, available}
+        end
+
+      index ->
+        {current_box, available} = List.pop_at(available, index)
+        {:match, current_box, available}
+    end
+  end
+
+  defp same_box?(current_box, earlier_box) do
+    same_position?(current_box, earlier_box) and current_box.amount == earlier_box.amount
+  end
+
+  defp same_position?(current_box, earlier_box) do
+    current_box.sid == earlier_box.sid and current_box.kind == earlier_box.kind and
+      current_box.number == earlier_box.number
+  end
+
+  defp box_key(box), do: {box.row, box.kind, box.number}
+
+  defp scan_status(scan_id) do
+    Repo.one!(from s in Scan, where: s.id == ^scan_id, select: s.status)
   end
 
   defp amount_key(box, :read), do: decimal_key(box.read_amount)
