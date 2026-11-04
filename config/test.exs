@@ -26,6 +26,23 @@ config :chathams, Chathams.Mailer, adapter: Swoosh.Adapters.Test
 # The test adapter holds Directory entries in memory.
 config :chathams, Chathams.Directory, adapter: Chathams.Directory.InMemory
 
+# Scan files go to a temporary directory. Tests never touch the real volume.
+config :chathams, Chathams.Storage,
+  adapter: Chathams.Storage.Local,
+  root:
+    Path.join(
+      System.tmp_dir!(),
+      "chathams-test-storage-#{System.get_env("MIX_TEST_PARTITION") || "0"}"
+    )
+
+# Oban never runs a job on its own in tests. The job tests call
+# `Oban.Testing.perform_job/3`, and the upload tests assert the enqueued job.
+config :chathams, Oban, testing: :manual, queues: [scan_reading: 1]
+
+# The PDF reader is slow; job and upload tests run on this stub
+# and seam 2 tests start from page reads.
+config :chathams, :scan_reader, Chathams.Scan.ReaderStub
+
 # Disable swoosh api client as it is only required for production adapters
 config :swoosh, :api_client, false
 

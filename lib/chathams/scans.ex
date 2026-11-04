@@ -1,0 +1,437 @@
+defmodule Chathams.Scans do
+  @moduledoc """
+  The Scans context: upload, background reading, retry and deletion.
+
+  An upload hashes the PDF, blocks an identical file with a link to the scan
+  that already holds it, stores the file through `Chathams.Storage` and creates
+  the scan in `reading`. `Chathams.Scans.ReadWorker` then reads it in the
+  background and moves it to `in_review`.
+
+  A scan that is not posted can be deleted with its records and files. A posted
+  scan cannot: it expires instead, and its records stay.
+  """
+
+  import Ecto.Query, warn: false
+
+  alias Blank.Audit.AuditLog
+  alias Chathams.Repo
+  alias Chathams.Scan.{BoxRead, CellRead, PageRead, RowRead}
+  alias Chathams.Scans.{Page, Scan}
+  alias Chathams.Storage
+
+  @topic "scans"
+  @posted_statuses ~w(posted expired)
+
+  @doc """
+  Subscribes the caller to scan changes, so a page can re-read the list when a
+  background read finishes or an admin deletes a scan.
+  """
+  @spec subscribe() :: :ok | {:error, term()}
+  def subscribe do
+    Phoenix.PubSub.subscribe(Chathams.PubSub, @topic)
+  end
+
+  @doc """
+  Returns every scan, newest upload first.
+  """
+  @spec list_scans() :: [Scan.t()]
+  def list_scans do
+    Repo.all(from s in Scan, order_by: [desc: s.uploaded_at, desc: s.id])
+  end
+
+  @doc """
+  Gets one scan, or nil.
+  """
+  @spec get_scan(integer()) :: Scan.t() | nil
+  def get_scan(id) when is_integer(id), do: Repo.get(Scan, id)
+
+  @doc """
+  Gets one scan, raising when it does not exist.
+  """
+  @spec get_scan!(integer()) :: Scan.t()
+  def get_scan!(id) when is_integer(id), do: Repo.get!(Scan, id)
+
+  @doc """
+  Gets one scan with its pages in page order.
+  """
+  @spec get_scan_with_pages!(integer()) :: Scan.t()
+  def get_scan_with_pages!(id) when is_integer(id) do
+    Repo.get!(Scan, id) |> Repo.preload(pages: from(p in Page, order_by: p.number))
+  end
+
+  @doc """
+  Uploads one scan PDF.
+
+  `attrs` holds `collected_on` and `original_file_name`. The file is hashed
+  first: an identical hash returns `{:error, {:duplicate, scan}}` with the scan
+  that already holds it. Otherwise the scan is created in `reading`, the PDF is
+  stored, and a reading job is enqueued.
+  """
+  @spec upload_scan(map(), binary(), AuditLog.t()) ::
+          {:ok, Scan.t()} | {:error, {:duplicate, Scan.t()} | Ecto.Changeset.t()}
+  def upload_scan(attrs, pdf, audit_context \\ AuditLog.system()) when is_binary(pdf) do
+    attrs = stringify_keys(attrs)
+    hash = sha256(pdf)
+
+    changeset =
+      %Scan{}
+      |> Scan.changeset(attrs)
+      |> Ecto.Changeset.put_change(:file_sha256, hash)
+      |> Ecto.Changeset.put_change(:status, "reading")
+      |> Ecto.Changeset.put_change(:uploaded_at, now())
+      |> Ecto.Changeset.put_change(:uploaded_by_id, actor_id(audit_context))
+
+    case Repo.insert(changeset) do
+      {:ok, scan} -> store_and_enqueue(scan, pdf)
+      {:error, changeset} -> duplicate_or_error(hash, changeset)
+    end
+  end
+
+  @doc """
+  Returns the latest collection date among scans that have been posted.
+
+  Expired scans were posted before their files went, so they count too.
+  """
+  @spec latest_posted_collection_on() :: Date.t() | nil
+  def latest_posted_collection_on do
+    Repo.one(
+      from s in Scan,
+        where: s.status in ^@posted_statuses,
+        select: max(s.collected_on)
+    )
+  end
+
+  @doc """
+  Returns the warning to show when a scan's collection date is earlier than
+  the latest posted collection, or nil when the date is not out of order.
+  """
+  @spec collection_warning(Scan.t()) :: String.t() | nil
+  def collection_warning(%Scan{collected_on: collected_on}) do
+    case latest_posted_collection_on() do
+      nil ->
+        nil
+
+      latest ->
+        if Date.before?(collected_on, latest) do
+          "The collection date is earlier than the latest posted collection (#{latest})."
+        end
+    end
+  end
+
+  @doc """
+  Enqueues reading again for a scan whose reading failed.
+  """
+  @spec retry_scan(Scan.t()) :: {:ok, Scan.t()} | {:error, :not_failed | :not_found | term()}
+  def retry_scan(%Scan{status: "failed"} = scan) do
+    scan =
+      scan
+      |> Ecto.Changeset.change(status: "reading", read_error: nil)
+      |> Repo.update!()
+
+    case enqueue(scan) do
+      {:ok, _job} ->
+        broadcast_change(scan)
+        {:ok, scan}
+
+      {:error, reason} ->
+        case record_failure(scan, "Could not start reading: #{inspect(reason)}") do
+          nil -> {:error, :not_found}
+          failed -> {:ok, failed}
+        end
+    end
+  end
+
+  def retry_scan(%Scan{}), do: {:error, :not_failed}
+
+  @doc """
+  Deletes an unposted scan with its pages and files.
+
+  A posted or expired scan returns `{:error, :posted}` and is left untouched.
+  """
+  @spec delete_scan(Scan.t()) :: {:ok, Scan.t()} | {:error, :posted | term()}
+  def delete_scan(%Scan{} = scan) do
+    if Scan.unposted?(scan) do
+      scan = Repo.preload(scan, pages: from(p in Page, order_by: p.number))
+
+      with :ok <- Storage.delete_many(files(scan)) do
+        {:ok, _deleted} = Repo.delete(scan)
+        broadcast_change(scan)
+        {:ok, scan}
+      end
+    else
+      {:error, :posted}
+    end
+  end
+
+  @doc """
+  Returns the storage key of a scan's PDF.
+  """
+  @spec pdf_key(Scan.t()) :: String.t()
+  def pdf_key(%Scan{id: id}), do: "scans/#{id}/scan.pdf"
+
+  @doc """
+  Returns the storage key of one page image.
+  """
+  @spec page_image_key(Scan.t(), pos_integer()) :: String.t()
+  def page_image_key(%Scan{id: id}, number), do: "scans/#{id}/pages/#{number}.png"
+
+  @doc false
+  @spec record_reading(Scan.t(), [PageRead.t()]) :: :ok
+  def record_reading(%Scan{} = scan, pages) do
+    case write_files(scan, pages) do
+      {:ok, keys} ->
+        store_reading(scan, pages, keys)
+
+      {:error, reason, keys} ->
+        Storage.delete_many(keys)
+        record_failure(scan, "Could not store the scan files: #{inspect(reason)}")
+        :ok
+    end
+  end
+
+  @doc false
+  @spec record_reading_failure(Scan.t(), term()) :: :ok
+  def record_reading_failure(%Scan{} = scan, reason) do
+    record_failure(scan, reading_error(reason))
+    :ok
+  end
+
+  # The admin may delete the scan while its job is reading. Check it still
+  # exists before inserting pages, and clean the written files when it is gone.
+  defp store_reading(scan, pages, keys) do
+    case Repo.get(Scan, scan.id) do
+      nil ->
+        Storage.delete_many(keys)
+        :ok
+
+      _scan ->
+        case insert_pages(scan, pages) do
+          {:ok, scan} ->
+            broadcast_change(scan)
+            :ok
+
+          {:error, reason} ->
+            Storage.delete_many(keys)
+            record_failure(scan, "Could not store the reading: #{inspect(reason)}")
+            :ok
+        end
+    end
+  end
+
+  defp broadcast_change(%Scan{id: id}) do
+    Phoenix.PubSub.broadcast(Chathams.PubSub, @topic, {:scan_changed, id})
+  end
+
+  defp store_and_enqueue(scan, pdf) do
+    case Storage.put(pdf_key(scan), pdf) do
+      :ok ->
+        case enqueue(scan) do
+          {:ok, _job} ->
+            broadcast_change(scan)
+            {:ok, scan}
+
+          {:error, reason} ->
+            case record_failure(scan, "Could not start reading: #{inspect(reason)}") do
+              nil -> {:ok, scan}
+              failed -> {:ok, failed}
+            end
+        end
+
+      {:error, reason} ->
+        Repo.delete!(scan)
+        {:error, {:storage, reason}}
+    end
+  end
+
+  defp duplicate_or_error(hash, changeset) do
+    case Repo.get_by(Scan, file_sha256: hash) do
+      nil -> {:error, changeset}
+      scan -> {:error, {:duplicate, scan}}
+    end
+  end
+
+  defp enqueue(scan) do
+    %{"scan_id" => scan.id}
+    |> Chathams.Scans.ReadWorker.new()
+    |> Oban.insert()
+  end
+
+  # Returns the failed scan, or nil when it was deleted while the job ran.
+  defp record_failure(%Scan{id: id} = scan, message) do
+    if Repo.get(Scan, id) do
+      scan =
+        scan
+        |> Ecto.Changeset.change(status: "failed", read_error: message)
+        |> Repo.update!()
+
+      broadcast_change(scan)
+      scan
+    end
+  end
+
+  defp reading_error(:not_found), do: "The scan PDF is missing from storage."
+  defp reading_error(reason), do: "Reading failed: #{inspect(reason)}"
+
+  defp write_files(scan, pages) do
+    Enum.reduce_while(pages, {:ok, []}, fn page, {:ok, written} ->
+      entries = file_entries(scan, page)
+
+      case write_entries(entries) do
+        :ok ->
+          {:cont, {:ok, Enum.map(entries, &elem(&1, 0)) ++ written}}
+
+        {:error, reason} ->
+          keys = Enum.map(entries, &elem(&1, 0)) ++ written
+          {:halt, {:error, reason, keys}}
+      end
+    end)
+  end
+
+  defp write_entries(entries) do
+    Enum.reduce_while(entries, :ok, fn {key, body}, :ok ->
+      case Storage.put(key, body) do
+        :ok -> {:cont, :ok}
+        error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp file_entries(scan, %PageRead{} = page) do
+    image = {page_image_key(scan, page.number), page.image}
+
+    row_entries =
+      page.rows
+      |> Enum.flat_map(fn %RowRead{} = row ->
+        row_entries(scan, page.number, row)
+      end)
+
+    [image | row_entries]
+  end
+
+  defp row_entries(scan, page_number, %RowRead{} = row) do
+    cells =
+      row.cells
+      |> Enum.reject(&is_nil(&1.crop))
+      |> Enum.map(fn %CellRead{} = cell ->
+        {cell_key(scan, page_number, row.number, cell.position), cell.crop}
+      end)
+
+    boxes =
+      row.boxes
+      |> Enum.reject(&is_nil(&1.crop))
+      |> Enum.map(fn %BoxRead{} = box ->
+        {box_key(scan, page_number, row.number, box), box.crop}
+      end)
+
+    cells ++ boxes
+  end
+
+  defp insert_pages(scan, pages) do
+    Repo.transaction(fn ->
+      Enum.each(pages, fn %PageRead{} = page ->
+        case Repo.insert(
+               Page.changeset(%Page{}, %{
+                 scan_id: scan.id,
+                 number: page.number,
+                 status: to_string(page.status),
+                 image_key: page_image_key(scan, page.number),
+                 read: page_read_map(scan, page)
+               })
+             ) do
+          {:ok, _page} -> :ok
+          {:error, changeset} -> Repo.rollback(changeset)
+        end
+      end)
+
+      scan
+      |> Ecto.Changeset.change(status: "in_review", page_count: length(pages), read_error: nil)
+      |> Repo.update!()
+    end)
+  end
+
+  defp page_read_map(scan, %PageRead{} = page) do
+    %{
+      "number" => page.number,
+      "status" => to_string(page.status),
+      "width_px" => page.width_px,
+      "height_px" => page.height_px,
+      "dpi" => page.dpi,
+      "template" => inspect(page.template),
+      "template_version" => page.template_version,
+      "markers" => page.markers,
+      "rows" => Enum.map(page.rows, &row_read_map(scan, page.number, &1))
+    }
+  end
+
+  defp row_read_map(scan, page_number, %RowRead{} = row) do
+    %{
+      "number" => row.number,
+      "kind" => to_string(row.kind),
+      "sid" => row.sid,
+      "sid_source" => to_string(row.sid_source),
+      "cells" =>
+        Enum.map(row.cells, fn %CellRead{} = cell ->
+          %{
+            "position" => cell.position,
+            "char" => cell.char,
+            "score" => cell.score,
+            "crop_key" =>
+              if(cell.crop, do: cell_key(scan, page_number, row.number, cell.position))
+          }
+        end),
+      "boxes" => Enum.map(row.boxes, &box_read_map(scan, page_number, row.number, &1))
+    }
+  end
+
+  defp box_read_map(scan, page_number, row_number, %BoxRead{} = box) do
+    %{
+      "kind" => to_string(box.kind),
+      "number" => box.number,
+      "amount" => amount_string(box.amount),
+      "characters" => box.characters,
+      "score" => box.score,
+      "cuts" => box.cuts,
+      "crop_key" => if(box.crop, do: box_key(scan, page_number, row_number, box))
+    }
+  end
+
+  defp box_key(scan, page_number, row_number, %BoxRead{} = box) do
+    "scans/#{scan.id}/pages/#{page_number}/boxes/#{row_number}_#{box.kind}_#{box.number}.png"
+  end
+
+  defp cell_key(scan, page_number, row_number, position) do
+    "scans/#{scan.id}/pages/#{page_number}/cells/#{row_number}_#{position}.png"
+  end
+
+  defp files(scan) do
+    [
+      pdf_key(scan)
+      | Enum.flat_map(scan.pages, fn page -> [page.image_key | read_keys(page.read)] end)
+    ]
+  end
+
+  defp read_keys(read) do
+    read
+    |> Map.get("rows", [])
+    |> Enum.flat_map(fn row ->
+      cell_keys = row |> Map.get("cells", []) |> Enum.map(& &1["crop_key"])
+      box_keys = row |> Map.get("boxes", []) |> Enum.map(& &1["crop_key"])
+      cell_keys ++ box_keys
+    end)
+    |> Enum.reject(&is_nil/1)
+  end
+
+  defp amount_string(nil), do: nil
+  defp amount_string(%Decimal{} = amount), do: Decimal.to_string(amount, :normal)
+
+  defp sha256(bytes), do: :crypto.hash(:sha256, bytes) |> Base.encode16(case: :lower)
+
+  defp now, do: DateTime.utc_now() |> DateTime.truncate(:second)
+
+  defp actor_id(%AuditLog{user_id: nil, user: %{id: id}}), do: id
+  defp actor_id(%AuditLog{user_id: id}), do: id
+
+  defp stringify_keys(attrs) do
+    Map.new(attrs, fn {key, value} -> {to_string(key), value} end)
+  end
+end

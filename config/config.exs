@@ -20,6 +20,16 @@ config :blank,
   repo: Chathams.Repo,
   use_local_timezone: true
 
+# Scan files. Deploy config in config/runtime.exs swaps in S3; the local disk
+# adapter is the default and writes under the mounted volume.
+config :chathams, Chathams.Storage,
+  adapter: Chathams.Storage.Local,
+  root: Path.expand("../tmp/scan_storage", __DIR__)
+
+# Oban owns background work. Queues are here so dev and test start; deploy
+# config sets the time zone and the production queue sizes.
+config :chathams, Oban, repo: Chathams.Repo, queues: [scan_reading: 2]
+
 # The Directory. The sid attribute is one deploy setting; `Chathams.Directory`
 # is the only reader of it. Test config swaps the adapter for the in-memory one.
 config :chathams, Chathams.Directory,

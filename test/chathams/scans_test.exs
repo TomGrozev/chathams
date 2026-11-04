@@ -1,0 +1,134 @@
+defmodule Chathams.ScansTest do
+  # Not async: Oban in manual mode and the shared DB sandbox are process-global.
+  use Chathams.DataCase, async: false
+
+  use Oban.Testing, repo: Chathams.Repo
+
+  import Chathams.ScansFixtures
+
+  alias Chathams.Repo
+  alias Chathams.Scan.ReaderStub
+  alias Chathams.Scans
+  alias Chathams.Scans.{Page, ReadWorker, Scan}
+  alias Chathams.Storage
+
+  describe "upload_scan/3" do
+    test "stores the PDF, creates the scan in reading and enqueues the job" do
+      pdf = "%PDF-1.4 upload test"
+
+      assert {:ok, %Scan{} = scan} =
+               Scans.upload_scan(
+                 %{collected_on: ~D[2026-11-02], original_file_name: "week-1.pdf"},
+                 pdf
+               )
+
+      assert scan.status == "reading"
+      assert scan.collected_on == ~D[2026-11-02]
+      assert scan.original_file_name == "week-1.pdf"
+      assert scan.file_sha256 == :crypto.hash(:sha256, pdf) |> Base.encode16(case: :lower)
+      assert scan.uploaded_at
+
+      assert {:ok, ^pdf} = Storage.get(Scans.pdf_key(scan))
+      assert_enqueued(worker: ReadWorker, args: %{scan_id: scan.id})
+    end
+
+    test "blocks an identical file and returns the existing scan" do
+      pdf = "%PDF-1.4 duplicate test"
+
+      assert {:ok, first} =
+               Scans.upload_scan(
+                 %{collected_on: ~D[2026-11-02], original_file_name: "first.pdf"},
+                 pdf
+               )
+
+      assert {:error, {:duplicate, existing}} =
+               Scans.upload_scan(
+                 %{collected_on: ~D[2026-11-03], original_file_name: "second.pdf"},
+                 pdf
+               )
+
+      assert existing.id == first.id
+      assert Repo.aggregate(Scan, :count) == 1
+    end
+
+    test "warns when the collection date is earlier than the latest posted collection" do
+      scan_fixture(%{
+        status: "posted",
+        collected_on: ~D[2026-11-01],
+        posted_at: DateTime.utc_now()
+      })
+
+      {:ok, older} =
+        Scans.upload_scan(
+          %{collected_on: ~D[2026-10-15], original_file_name: "older.pdf"},
+          "%PDF older"
+        )
+
+      assert Scans.collection_warning(older) =~ "earlier than the latest posted collection"
+      assert Scans.collection_warning(older) =~ "2026-11-01"
+
+      {:ok, newer} =
+        Scans.upload_scan(
+          %{collected_on: ~D[2026-11-05], original_file_name: "newer.pdf"},
+          "%PDF newer"
+        )
+
+      refute Scans.collection_warning(newer)
+    end
+  end
+
+  describe "delete_scan/2" do
+    test "deletes an unposted scan with its records and files" do
+      scan = upload_fixture()
+      :ok = perform_job(ReadWorker, %{"scan_id" => scan.id})
+
+      scan = Scans.get_scan_with_pages!(scan.id)
+      assert [page] = scan.pages
+      image_key = page.image_key
+
+      crop_key =
+        page.read["rows"] |> hd() |> Map.fetch!("boxes") |> hd() |> Map.fetch!("crop_key")
+
+      assert {:ok, _scan} = Storage.get(Scans.pdf_key(scan))
+      assert {:ok, _image} = Storage.get(image_key)
+      assert {:ok, _crop} = Storage.get(crop_key)
+
+      assert {:ok, _deleted} = Scans.delete_scan(scan)
+
+      assert Scans.get_scan(scan.id) == nil
+      assert Repo.aggregate(Page, :count) == 0
+      assert {:error, :not_found} = Storage.get(Scans.pdf_key(scan))
+      assert {:error, :not_found} = Storage.get(image_key)
+      assert {:error, :not_found} = Storage.get(crop_key)
+    end
+
+    test "refuses to delete a posted scan" do
+      scan = scan_fixture(%{status: "posted", posted_at: DateTime.utc_now()})
+
+      assert {:error, :posted} = Scans.delete_scan(scan)
+      assert Scans.get_scan(scan.id)
+    end
+  end
+
+  describe "retry_scan/1" do
+    test "moves a failed scan back to reading and enqueues the job" do
+      scan = scan_fixture(%{status: "failed", read_error: "Reading failed"})
+
+      assert {:ok, retried} = Scans.retry_scan(scan)
+      assert retried.status == "reading"
+      assert retried.read_error == nil
+      assert_enqueued(worker: ReadWorker, args: %{scan_id: scan.id})
+    end
+
+    test "refuses a scan that did not fail" do
+      scan = scan_fixture(%{status: "in_review"})
+      assert {:error, :not_failed} = Scans.retry_scan(scan)
+    end
+  end
+
+  test "the reader stub is the configured seam" do
+    assert Chathams.Scan.ReaderStub == Application.get_env(:chathams, :scan_reader)
+    assert {:ok, [page]} = ReaderStub.read("%PDF", Chathams.Sheet.Template)
+    assert page.number == 1
+  end
+end

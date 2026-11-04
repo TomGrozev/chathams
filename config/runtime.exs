@@ -188,10 +188,12 @@ if config_env() == :prod do
 
   # ## Background jobs
   #
-  # Oban owns background work. The queues, cron entries and reminder schedule
-  # belong to the tickets that add those jobs; this fixes the repo and the
-  # configured time zone they run in.
-  config :chathams, Oban, repo: Chathams.Repo, timezone: optional_env.("TIME_ZONE", "Etc/UTC")
+  # Oban owns background work. Reading a scan runs here, two jobs per host;
+  # the cron entries and reminder schedule belong to the tickets that add them.
+  config :chathams, Oban,
+    repo: Chathams.Repo,
+    timezone: optional_env.("TIME_ZONE", "Etc/UTC"),
+    queues: [scan_reading: 2]
 
   config :chathams, :dns_cluster_query, System.get_env("DNS_CLUSTER_QUERY")
 

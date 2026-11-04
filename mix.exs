@@ -69,6 +69,8 @@ defmodule Chathams.MixProject do
       {:dns_cluster, "~> 0.2.0"},
       {:tz, "~> 0.28"},
       {:bandit, "~> 1.5"},
+      {:oban, "~> 2.24"},
+      {:aws_signature, "~> 0.4.3"},
       {:blank, path: "../blank"},
       {:eqrcode, "~> 0.2"},
       {:image, "~> 0.62"},

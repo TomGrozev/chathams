@@ -12,8 +12,7 @@ defmodule Chathams.Application do
       Chathams.Repo,
       {DNSCluster, query: Application.get_env(:chathams, :dns_cluster_query) || :ignore},
       {Phoenix.PubSub, name: Chathams.PubSub},
-      # Start a worker by calling: Chathams.Worker.start_link(arg)
-      # {Chathams.Worker, arg},
+      {Oban, Application.fetch_env!(:chathams, Oban)},
       # Start to serve requests, typically the last entry
       ChathamsWeb.Endpoint
     ]
