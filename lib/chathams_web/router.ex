@@ -44,6 +44,7 @@ defmodule ChathamsWeb.Router do
       on_mount: [{Blank.Plugs.Auth, :ensure_authenticated}, {ChathamsWeb.StaffAuth, :staff}] do
       live "/", Portal.BalanceLive, :index
       live "/history", Portal.HistoryLive, :index
+      live "/statement", Portal.StatementLive, :index
       live "/claims", Portal.ClaimsLive, :index
       live "/prices", Portal.PriceListLive, :index
     end
@@ -58,7 +59,15 @@ defmodule ChathamsWeb.Router do
   # the person in first. It keeps staff off every admin LiveView, Blank's own
   # pages included.
   blank_admin "/admin",
-    on_mount: [{Blank.Plugs.Auth, :ensure_authenticated}, {ChathamsWeb.StaffAuth, :admin}] do
+    on_mount: [
+      {Blank.Plugs.Auth, :ensure_authenticated},
+      {ChathamsWeb.StaffAuth, :admin},
+      {ChathamsWeb.StaffAuth, :admin_home}
+    ] do
+    live "/home", ChathamsWeb.Admin.HomeLive, :home
+    live "/reports/:report", ChathamsWeb.Admin.ReportLive, :show
+    get "/reports/:report/csv", ChathamsWeb.Admin.ReportsController, :download
+    live "/statements/:sid", ChathamsWeb.Admin.StatementLive, :show
     live "/directory", ChathamsWeb.Admin.DirectoryLive, :index
     admin_page("/staff", ChathamsWeb.Admin.StaffLive)
     admin_page("/settings/chathams", ChathamsWeb.Admin.SettingsLive)

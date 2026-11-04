@@ -51,6 +51,17 @@ defmodule ChathamsWeb.StaffAuth do
     end
   end
 
+  def on_mount(:admin_home, _params, _session, socket) do
+    # Blank fixes its dashboard at the admin root and offers no hook for app
+    # content, so send the landing page to ours. This hook runs for every
+    # route in the admin session; only Blank's own dashboard is redirected.
+    if socket.view == Blank.Pages.HomeLive do
+      {:halt, redirect(socket, to: Path.join(socket.router.__blank_prefix__(), "/home"))}
+    else
+      {:cont, socket}
+    end
+  end
+
   defp staff_for(user), do: user |> identity() |> Accounts.get_staff_by_identity()
 
   # ponytail: Blank's user has no identity field yet (TomGrozev/blank#38

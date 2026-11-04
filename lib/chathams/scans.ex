@@ -42,6 +42,14 @@ defmodule Chathams.Scans do
   end
 
   @doc """
+  Counts the scans waiting in review.
+  """
+  @spec count_in_review() :: non_neg_integer()
+  def count_in_review do
+    Repo.aggregate(from(s in Scan, where: s.status == "in_review"), :count)
+  end
+
+  @doc """
   Gets one scan, or nil.
   """
   @spec get_scan(integer()) :: Scan.t() | nil

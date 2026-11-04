@@ -56,6 +56,14 @@ defmodule Chathams.Claims do
   def get_claim!(id), do: Repo.get!(PaymentClaim, id)
 
   @doc """
+  Counts every pending claim across staff, for the admin home page.
+  """
+  @spec count_pending() :: non_neg_integer()
+  def count_pending do
+    Repo.aggregate(from(c in PaymentClaim, where: c.status == "pending"), :count)
+  end
+
+  @doc """
   Lists one staff member's pending claims, oldest paid date first.
 
   The admin payment form uses this to offer a claim for a hand-recorded bank

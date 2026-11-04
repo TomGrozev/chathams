@@ -9,28 +9,25 @@ defmodule ChathamsWeb.PortalComponents do
   use Phoenix.Component
 
   alias Chathams.Ledger.CollectionHistory
+  alias ChathamsWeb.Money
 
   @doc """
   Formats an amount as dollars with two places, without a sign.
   """
   @spec money(Decimal.t()) :: String.t()
-  def money(%Decimal{} = amount) do
-    "$" <> (amount |> Decimal.abs() |> Decimal.round(2) |> Decimal.to_string(:normal))
-  end
+  def money(%Decimal{} = amount), do: Money.format(amount)
 
   @doc """
   Says a balance as an amount: "$4.20", "Credit $2.00" or "$0.00".
   """
   @spec balance_text(Decimal.t()) :: String.t()
-  def balance_text(%Decimal{} = balance) do
-    if credit?(balance), do: "Credit " <> money(balance), else: money(balance)
-  end
+  def balance_text(%Decimal{} = balance), do: Money.balance(balance)
 
   @doc """
   True when a balance is a credit.
   """
   @spec credit?(Decimal.t()) :: boolean()
-  def credit?(%Decimal{} = balance), do: Decimal.compare(balance, 0) == :lt
+  def credit?(%Decimal{} = balance), do: Money.credit?(balance)
 
   @doc """
   Counts purchases in words: "1 purchase", "3 purchases".
@@ -94,7 +91,7 @@ defmodule ChathamsWeb.PortalComponents do
       </div>
       <div :if={!Decimal.eq?(@adjusted, 0)} class="pt-sum-line" data-role="adjusted">
         <dt>Adjusted</dt>
-        <dd><span class="pt-op" aria-hidden="true">{sign(@adjusted)}</span>{money(@adjusted)}</dd>
+        <dd>{signed_amount(@adjusted)}</dd>
       </div>
       <div class="pt-sum-line is-result" data-role="closing">
         <dt>{closing_label(@entry)}</dt>
@@ -141,8 +138,10 @@ defmodule ChathamsWeb.PortalComponents do
   defp total(records),
     do: Enum.reduce(records, Decimal.new("0.00"), &Decimal.add(&1.amount, &2))
 
-  defp sign(amount), do: if(Decimal.negative?(amount), do: "−", else: "+")
+  defp signed_amount(amount) do
+    if Decimal.negative?(amount), do: Money.balance(amount), else: "+" <> Money.format(amount)
+  end
 
-  defp closing_label(%CollectionHistory{collected_on: nil}), do: "Balance now"
-  defp closing_label(%CollectionHistory{}), do: "Balance after"
+  defp closing_label(%{collected_on: nil}), do: "Balance now"
+  defp closing_label(%{}), do: "Balance after"
 end
