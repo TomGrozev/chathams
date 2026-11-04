@@ -1,0 +1,1262 @@
+defmodule Chathams.Ledger do
+  @moduledoc """
+  The ledger: page reads become records, an admin decides the flags, and Post
+  changes balances.
+
+  This is test seam 2. Everything after Post reads balances through
+  `balances/1`, and every later ticket calls the functions here rather than
+  querying the tables.
+
+  A balance is never stored. It is one shared query: confirmed purchases on
+  posted scans, plus adjustments, minus payments. Purchases count by their
+  scan's `collected_on`, payments by `received_on`, and adjustments by
+  `entry_date`. The query takes an optional "as of" date so a report can show
+  the balances at the end of a past period.
+
+  Balances change only at Post. Review decisions set what will post; they do
+  not count until the scan is posted. Cash paid boxes become cash payments in
+  the same transaction.
+
+  A page excluded with a reason drops out of every report, before or after
+  Post, because every report uses the one balance query. Including the page
+  again puts it back.
+
+  Flags are derived from the read records, never stored. `list_flags/1`
+  returns only the flags that still need a decision, in the spec's order.
+  """
+
+  import Ecto.Query, warn: false
+
+  alias Blank.Audit
+  alias Blank.Audit.AuditLog
+  alias Chathams.Accounts
+  alias Chathams.Accounts.Staff
+  alias Chathams.Directory
+  alias Chathams.Directory.Entry
+
+  alias Chathams.Ledger.{
+    Adjustment,
+    CashPaidBoxRead,
+    Collection,
+    DuplicateFlag,
+    Flag,
+    Payment,
+    Period,
+    Purchase,
+    Row
+  }
+
+  alias Chathams.Repo
+  alias Chathams.Scans.{Page, Scan}
+  alias Chathams.Settings
+
+  @posted_statuses ~w(posted expired)
+  @readable_statuses ~w(in_review posted expired)
+  @open_review_states ~w(open unreadable)
+  @posting_review_states ~w(confirmed saved)
+
+  @typedoc """
+  A price box read or a cash paid box read, as the admin sees it in review.
+  """
+  @type box :: Purchase.t() | CashPaidBoxRead.t()
+
+  @typedoc """
+  A typed amount from the one review field. A string is parsed, so the
+  LiveView can pass the field value through unchanged.
+  """
+  @type amount :: Decimal.t() | String.t()
+
+  @typedoc """
+  Why an admin excluded a page: `:duplicate`, `:blank_page`, `:unreadable`, or
+  `:other`, which also requires a note.
+  """
+  @type exclusion_reason :: :duplicate | :blank_page | :unreadable | :other
+
+  @typedoc """
+  Options for `exclude_page/4` and `include_page/3`.
+
+    * `:note` — required when the reason is `:other`, ignored otherwise.
+    * `:audit_context` — who made the change. Defaults to a system actor.
+  """
+  @type exclusion_opts :: [note: String.t(), audit_context: AuditLog.t()]
+
+  @typedoc """
+  Options for `post_scan/2`.
+
+    * `:audit_context` — who posted the scan. Defaults to a system actor.
+  """
+  @type post_opts :: [audit_context: AuditLog.t()]
+
+  @typedoc """
+  A reason Post is refused:
+
+    * `{:open_flag, flag}` — a flag still needs a box, row or page decision.
+    * `{:row_without_staff, row}` — a row with filled boxes has no staff member.
+    * `{:undecided_duplicate, flag}` — a duplicate flag is still undecided.
+  """
+  @type blocker ::
+          {:open_flag, Flag.t()}
+          | {:row_without_staff, Row.t()}
+          | {:undecided_duplicate, DuplicateFlag.t()}
+
+  @type post_error :: {:not_in_review, Scan.t()} | {:blocked, [blocker()]}
+
+  @type decision_error :: :posted | :not_found | Ecto.Changeset.t()
+
+  @type exclusion_error :: decision_error() | :note_required
+
+  @doc """
+  Turns the page reads stored on `scan` into ledger records.
+
+  One row is written per read row, one purchase per filled price box and one
+  cash paid box read per filled cash paid box. Flags are derived from those
+  records, duplicate detection runs, and the scan stays in review.
+
+  Call it once, after `Chathams.Scans` has stored the reading and before
+  review. It runs in one transaction.
+  """
+  @spec ingest_scan(Scan.t()) :: {:ok, Scan.t()} | {:error, Ecto.Changeset.t()}
+  def ingest_scan(%Scan{} = scan) do
+    Repo.transaction(fn ->
+      scan = Repo.preload(scan, pages: from(p in Page, order_by: p.number))
+      threshold = Settings.get(:review_threshold)
+
+      Enum.each(scan.pages, fn page ->
+        Enum.each(page.read["rows"] || [], fn read ->
+          row = insert_row!(page, read)
+          filled? = insert_boxes!(row, read["boxes"] || [])
+          auto_match_row(row, read, filled?, threshold)
+        end)
+      end)
+
+      case detect_duplicates(scan, :all) do
+        :ok -> Repo.get!(Scan, scan.id)
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    end)
+  end
+
+  @doc """
+  Returns the flags that still need a decision, worst first.
+
+  The order is page flags, then low-score amounts, then cut-split boxes, then
+  handwritten sids, then duplicate pages. Inside a kind the worst score comes
+  first: the lowest score for low-score and cut-split reads, the lowest cell
+  score for a handwritten sid, the highest match share for a duplicate. Ties go
+  by page, then row, then box.
+
+  A decided flag and any flag on an excluded page does not appear. Post is
+  allowed only when this list is empty.
+  """
+  @spec list_flags(Scan.t()) :: [Flag.t()]
+  def list_flags(%Scan{} = scan) do
+    threshold = Settings.get(:review_threshold)
+
+    pages =
+      Repo.all(from p in Page, where: p.scan_id == ^scan.id, order_by: p.number)
+
+    pages_by_id = Map.new(pages, &{&1.id, &1})
+    active_ids = for page <- pages, is_nil(page.excluded_at), do: page.id
+
+    rows =
+      if active_ids == [] do
+        []
+      else
+        Repo.all(from r in Row, where: r.page_id in ^active_ids)
+      end
+
+    rows_by_id = Map.new(rows, &{&1.id, &1})
+
+    boxes =
+      boxes_for(Purchase, Map.keys(rows_by_id)) ++
+        boxes_for(CashPaidBoxRead, Map.keys(rows_by_id))
+
+    boxes_by_row = Enum.group_by(boxes, & &1.row_id)
+
+    page_flags =
+      for page <- pages,
+          page.status == "missing_markers",
+          is_nil(page.excluded_at) do
+        {{0, page.number, 0, 0}, %Flag{kind: :page_flag, page: page, score: nil}}
+      end
+
+    box_flags =
+      Enum.flat_map(boxes, fn box ->
+        box_flags(box, rows_by_id, pages_by_id, threshold)
+      end)
+
+    sid_flags =
+      for row <- rows,
+          is_nil(row.staff_sid),
+          row_posts_boxes?(Map.get(boxes_by_row, row.id, [])) do
+        sid_flag(row, Map.fetch!(pages_by_id, row.page_id))
+      end
+
+    (page_flags ++ box_flags ++ sid_flags ++ duplicate_flags(scan))
+    |> Enum.sort_by(fn {key, _flag} -> key end)
+    |> Enum.map(&elem(&1, 1))
+  end
+
+  @doc """
+  Confirms the amount the reader saw in `box`.
+
+  `box` may be a price box or a cash paid box. It posts as `read_amount`.
+  """
+  @spec confirm_box(Scan.t(), box()) :: {:ok, box()} | {:error, decision_error()}
+  def confirm_box(%Scan{} = scan, box) do
+    with :ok <- editable(scan),
+         {:ok, box} <- fetch_box(scan, box) do
+      update_box(box, %{review_state: "confirmed", amount: box.read_amount})
+    end
+  end
+
+  @doc """
+  Saves the amount the admin typed for `box`.
+
+  This is the decision for a corrected read and the way out of a box marked
+  unreadable. An empty, negative or unparseable amount is an error.
+  """
+  @spec save_box_amount(Scan.t(), box(), amount()) ::
+          {:ok, box()} | {:error, decision_error()}
+  def save_box_amount(%Scan{} = scan, box, amount) do
+    with :ok <- editable(scan),
+         {:ok, box} <- fetch_box(scan, box),
+         {:ok, amount} <- parse_amount(amount) do
+      update_box(box, %{review_state: "saved", amount: amount})
+    end
+  end
+
+  @doc """
+  Marks `box` empty, so the box posts no amount and makes no purchase or cash
+  payment.
+  """
+  @spec mark_box_empty(Scan.t(), box()) :: {:ok, box()} | {:error, decision_error()}
+  def mark_box_empty(%Scan{} = scan, box) do
+    with :ok <- editable(scan),
+         {:ok, box} <- fetch_box(scan, box) do
+      update_box(box, %{review_state: "empty", amount: nil})
+    end
+  end
+
+  @doc """
+  Marks `box` unreadable.
+
+  The box stays a flag until the admin saves a value or marks it empty, so
+  nothing unread posts.
+  """
+  @spec mark_box_unreadable(Scan.t(), box()) :: {:ok, box()} | {:error, decision_error()}
+  def mark_box_unreadable(%Scan{} = scan, box) do
+    with :ok <- editable(scan),
+         {:ok, box} <- fetch_box(scan, box) do
+      update_box(box, %{review_state: "unreadable", amount: nil})
+    end
+  end
+
+  @doc """
+  Matches `row` to an existing staff member, given as a `Staff` or an sid.
+
+  The sid is normalised to the stored form before the match. A row with no
+  filled boxes needs no owner and is left alone.
+  """
+  @spec match_row(Scan.t(), Row.t(), Staff.t() | String.t()) ::
+          {:ok, Row.t()} | {:error, decision_error()}
+  def match_row(%Scan{} = scan, %Row{} = row, staff_or_sid) do
+    with :ok <- editable(scan),
+         {:ok, row} <- fetch_row(scan, row) do
+      if row_posts_boxes?(row) do
+        with {:ok, staff} <- fetch_staff(staff_or_sid) do
+          update_row(row, %{staff_sid: staff.sid})
+        end
+      else
+        {:ok, row}
+      end
+    end
+  end
+
+  @doc """
+  Imports the chosen Directory entry and matches `row` to the imported staff
+  member.
+
+  The entry's sid, names and email are copied. If the row's read sid differs
+  from the entry's sid, the row takes the entry's sid. When a staff member with
+  that sid is already marked "not in Directory", that record is linked and the
+  mark cleared.
+  """
+  @spec import_row_from_directory(Scan.t(), Row.t(), Entry.t()) ::
+          {:ok, Row.t()} | {:error, decision_error()}
+  def import_row_from_directory(%Scan{} = scan, %Row{} = row, %Entry{} = entry) do
+    with :ok <- editable(scan),
+         {:ok, row} <- fetch_row(scan, row) do
+      if row_posts_boxes?(row) do
+        with {:ok, staff} <- import_entry(entry) do
+          update_row(row, %{staff_sid: staff.sid, sid: Staff.normalize_sid(entry.sid)})
+        end
+      else
+        {:ok, row}
+      end
+    end
+  end
+
+  @doc """
+  Creates a staff member marked "not in Directory" and matches `row` to them.
+
+  `attrs` holds the confirmed `:first_name`, `:last_name` and optional
+  `:email`; it may also override the `:sid`. The row takes whichever sid the
+  new staff member was created with.
+  """
+  @spec create_staff_for_row(Scan.t(), Row.t(), map()) ::
+          {:ok, Row.t()} | {:error, decision_error()}
+  def create_staff_for_row(%Scan{} = scan, %Row{} = row, attrs) do
+    with :ok <- editable(scan),
+         {:ok, row} <- fetch_row(scan, row) do
+      if row_posts_boxes?(row) do
+        case Accounts.create_staff(staff_attrs(row, attrs)) do
+          {:ok, staff} -> update_row(row, %{staff_sid: staff.sid, sid: staff.sid})
+          {:error, changeset} -> {:error, changeset}
+        end
+      else
+        {:ok, row}
+      end
+    end
+  end
+
+  @doc """
+  Decides a duplicate flag.
+
+  `:keep` leaves the page in the scan. `:exclude` excludes the page with the
+  Duplicate reason. Either decision closes the flag.
+  """
+  @spec decide_duplicate(Scan.t(), DuplicateFlag.t(), DuplicateFlag.decision()) ::
+          {:ok, DuplicateFlag.t()} | {:error, decision_error()}
+  def decide_duplicate(%Scan{} = scan, %DuplicateFlag{} = duplicate_flag, decision)
+      when decision in [:keep, :exclude] do
+    with :ok <- editable(scan),
+         {:ok, duplicate_flag, page} <- fetch_duplicate_flag(scan, duplicate_flag) do
+      Repo.transaction(fn ->
+        result =
+          case decision do
+            :exclude ->
+              with {:ok, _page} <- exclude_page(scan, page, :duplicate),
+                   {:ok, flag} <- set_duplicate_decision(duplicate_flag, "exclude") do
+                {:ok, flag}
+              end
+
+            :keep ->
+              with {:ok, _page} <- release_duplicate_page(scan, page),
+                   {:ok, flag} <- set_duplicate_decision(duplicate_flag, "keep") do
+                {:ok, flag}
+              end
+          end
+
+        case result do
+          {:ok, flag} -> flag
+          {:error, reason} -> Repo.rollback(reason)
+        end
+      end)
+    end
+  end
+
+  @doc """
+  Excludes `page` with a required reason.
+
+  A note is required when the reason is `:other`. The page then counts in no
+  balance and no report, whether the scan is before or after Post. An excluded
+  page can be included again with `include_page/3`.
+
+  Options are `:note` and `:audit_context`.
+  """
+  @spec exclude_page(Scan.t(), Page.t(), exclusion_reason(), exclusion_opts()) ::
+          {:ok, Page.t()} | {:error, exclusion_error()}
+  def exclude_page(%Scan{} = scan, %Page{} = page, reason, opts \\ [])
+      when reason in [:duplicate, :blank_page, :unreadable, :other] do
+    audit_context = Keyword.get(opts, :audit_context, AuditLog.system())
+
+    with {:ok, page} <- fetch_page(scan, page),
+         {:ok, note} <- exclusion_note(reason, Keyword.get(opts, :note)) do
+      Repo.transaction(fn ->
+        attrs = %{
+          excluded_at: now(),
+          excluded_by_id: actor_id(audit_context),
+          exclusion_reason: to_string(reason),
+          exclusion_note: note
+        }
+
+        case Repo.update(Page.changeset(page, attrs)) do
+          {:ok, page} ->
+            Audit.log!(audit_context, "app.page_excluded", %{
+              page_id: page.id,
+              reason: to_string(reason)
+            })
+
+            page
+
+          {:error, changeset} ->
+            Repo.rollback(changeset)
+        end
+      end)
+    end
+  end
+
+  @doc """
+  Includes an excluded page again.
+
+  The page counts in every report again and its duplicate flags reopen without
+  a decision. Options are `:audit_context`.
+  """
+  @spec include_page(Scan.t(), Page.t(), exclusion_opts()) ::
+          {:ok, Page.t()} | {:error, decision_error()}
+  def include_page(%Scan{} = scan, %Page{} = page, opts \\ []) do
+    audit_context = Keyword.get(opts, :audit_context, AuditLog.system())
+
+    with {:ok, page} <- fetch_page(scan, page) do
+      Repo.transaction(fn ->
+        attrs = %{
+          excluded_at: nil,
+          excluded_by_id: nil,
+          exclusion_reason: nil,
+          exclusion_note: nil
+        }
+
+        case Repo.update(Page.changeset(page, attrs)) do
+          {:ok, page} ->
+            Repo.update_all(
+              from(d in DuplicateFlag, where: d.page_id == ^page.id),
+              set: [decision: nil, updated_at: now()]
+            )
+
+            Audit.log!(audit_context, "app.page_included", %{page_id: page.id})
+            page
+
+          {:error, changeset} ->
+            Repo.rollback(changeset)
+        end
+      end)
+    end
+  end
+
+  @doc """
+  Posts `scan` in one transaction.
+
+  Post first runs the duplicate check again against scans posted since upload.
+  It is refused with `{:error, {:not_in_review, scan}}` unless the scan is in
+  review, and with `{:error, {:blocked, blockers}}` while any flag is open, any
+  row with filled boxes has no staff member, or any duplicate flag is
+  undecided.
+
+  On success it writes a cash payment for every cash paid box decided with a
+  value, sets the posting admin and `posted_at`, and makes the scan read-only
+  except for corrections and exclusions. Balances change here and nowhere else.
+  """
+  @spec post_scan(Scan.t(), post_opts()) :: {:ok, Scan.t()} | {:error, post_error()}
+  def post_scan(%Scan{} = scan, opts \\ []) do
+    audit_context = Keyword.get(opts, :audit_context, AuditLog.system())
+
+    case Repo.get(Scan, scan.id) do
+      %Scan{status: "in_review"} = scan ->
+        :ok = detect_duplicates(scan, {:posted_since, scan.uploaded_at})
+        scan = Repo.get!(Scan, scan.id)
+
+        case post_blockers(scan) do
+          [] -> do_post(scan, audit_context)
+          blockers -> {:error, {:blocked, blockers}}
+        end
+
+      %Scan{} = scan ->
+        {:error, {:not_in_review, scan}}
+
+      nil ->
+        {:error, {:not_in_review, scan}}
+    end
+  end
+
+  @doc """
+  Returns one staff member's balance, or zero when they have no entries.
+
+  Reads `balances/1`, so it is the same query every report uses. `as_of` is
+  inclusive; nil means everything to date.
+  """
+  @spec balance(Staff.t() | String.t(), Date.t() | nil) :: Decimal.t()
+  def balance(staff_or_sid, as_of \\ nil) do
+    Map.get(balances(as_of), sid_of(staff_or_sid), Decimal.new("0.00"))
+  end
+
+  @doc """
+  The one balance query: net amount owed, one entry per staff member whose
+  balance is not zero.
+
+  Confirmed purchases on posted scans, plus adjustments, minus payments.
+  Purchases count by their scan's `collected_on`, payments by `received_on`,
+  adjustments by `entry_date`. `as_of` is inclusive; nil means to date. A
+  missing key means zero.
+
+  Purchases and cash payments on excluded pages never count, before or after
+  Post. Every report, the staff statement, the portal and reminders call this
+  function; none stores or recomputes a balance.
+  """
+  @spec balances(Date.t() | nil) :: %{String.t() => Decimal.t()}
+  def balances(as_of \\ nil) do
+    union =
+      purchases_total_query(as_of)
+      |> union_all(^payments_total_query(as_of))
+      |> union_all(^adjustments_total_query(as_of))
+
+    from(u in subquery(union),
+      group_by: u.staff_sid,
+      having: sum(u.amount * u.direction) != 0,
+      select: {u.staff_sid, sum(u.amount * u.direction)}
+    )
+    |> Repo.all()
+    |> Map.new()
+  end
+
+  @doc """
+  Returns every collection, newest first, with its derived period and scans.
+
+  Scans with the same `collected_on` form one collection. Collections are
+  derived, never stored, so an upload out of order recomputes the periods.
+  """
+  @spec list_collections() :: [Collection.t()]
+  def list_collections do
+    dates =
+      Repo.all(
+        from s in Scan,
+          where: s.status in ^@readable_statuses,
+          distinct: true,
+          select: s.collected_on,
+          order_by: [desc: s.collected_on]
+      )
+
+    scans =
+      Repo.all(
+        from s in Scan,
+          where: s.status in ^@readable_statuses,
+          order_by: [desc: s.collected_on, desc: s.uploaded_at, desc: s.id]
+      )
+
+    scans_by_date = Enum.group_by(scans, & &1.collected_on)
+
+    dates
+    |> Enum.with_index()
+    |> Enum.map(fn {date, index} ->
+      %Collection{
+        collected_on: date,
+        period: %Period{from: Enum.at(dates, index + 1), through: date},
+        scans: Map.get(scans_by_date, date, [])
+      }
+    end)
+  end
+
+  @doc """
+  Returns the period that ends on `collected_on`.
+
+  The period starts at the previous distinct collection date, inclusive, or is
+  open at the start for the first collection.
+  """
+  @spec period_for(Date.t()) :: Period.t()
+  def period_for(%Date{} = collected_on) do
+    previous =
+      Repo.one(
+        from s in Scan,
+          where: s.status in ^@readable_statuses,
+          where: s.collected_on < ^collected_on,
+          select: max(s.collected_on)
+      )
+
+    %Period{from: previous, through: collected_on}
+  end
+
+  ## Ingest
+
+  defp insert_row!(page, read) do
+    attrs = %{
+      page_id: page.id,
+      number: read["number"],
+      kind: read["kind"],
+      sid: read["sid"],
+      sid_source: read["sid_source"],
+      cells: read["cells"] || []
+    }
+
+    case Repo.insert(Row.changeset(%Row{}, attrs)) do
+      {:ok, row} -> row
+      {:error, changeset} -> Repo.rollback(changeset)
+    end
+  end
+
+  defp insert_boxes!(row, boxes) do
+    Enum.reduce(boxes, false, fn box, filled? ->
+      case box["amount"] do
+        nil ->
+          filled?
+
+        amount ->
+          schema = box_schema(box["kind"])
+
+          attrs = %{
+            row_id: row.id,
+            number: box["number"],
+            read_amount: Decimal.new(amount),
+            characters: box["characters"] || [],
+            score: box["score"],
+            cuts: box["cuts"] || []
+          }
+
+          case Repo.insert(schema.changeset(struct(schema), attrs)) do
+            {:ok, _box} -> true
+            {:error, changeset} -> Repo.rollback(changeset)
+          end
+      end
+    end)
+  end
+
+  defp box_schema("cash_paid_box"), do: CashPaidBoxRead
+  defp box_schema("price_box"), do: Purchase
+
+  defp auto_match_row(_row, _read, false, _threshold), do: :ok
+
+  defp auto_match_row(%Row{kind: "printed"} = row, _read, true, _threshold) do
+    if complete_sid?(row.sid) do
+      case Repo.get(Staff, row.sid) do
+        %Staff{} = staff -> update_row(row, %{staff_sid: staff.sid})
+        nil -> :ok
+      end
+    else
+      :ok
+    end
+  end
+
+  defp auto_match_row(%Row{kind: "blank"} = row, read, true, threshold) do
+    if confident_cells?(read["cells"] || [], threshold) and complete_sid?(row.sid) do
+      case Repo.get(Staff, row.sid) do
+        %Staff{} = staff -> update_row(row, %{staff_sid: staff.sid})
+        nil -> auto_match_from_directory(row)
+      end
+    else
+      :ok
+    end
+  end
+
+  defp auto_match_from_directory(row) do
+    case Directory.lookup(row.sid) do
+      {:ok, entry} ->
+        case import_entry(entry) do
+          {:ok, staff} -> update_row(row, %{staff_sid: staff.sid})
+          {:error, _changeset} -> :ok
+        end
+
+      {:error, _reason} ->
+        :ok
+    end
+  end
+
+  defp import_entry(%Entry{} = entry) do
+    sid = Staff.normalize_sid(entry.sid)
+
+    case Accounts.import_directory_staff([entry]) do
+      %{imported: [staff | _]} ->
+        {:ok, staff}
+
+      %{linked: [staff | _]} ->
+        {:ok, staff}
+
+      %{skipped: [_sid | _]} ->
+        case Repo.get(Staff, sid) do
+          %Staff{} = staff -> {:ok, staff}
+          nil -> {:error, %Ecto.Changeset{data: %Staff{sid: sid}, params: %{}}}
+        end
+
+      %{errors: [{_sid, changeset} | _]} ->
+        {:error, changeset}
+    end
+  end
+
+  defp staff_attrs(row, attrs) do
+    %{
+      sid: Map.get(attrs, :sid) || Map.get(attrs, "sid") || row.sid,
+      first_name: Map.get(attrs, :first_name) || Map.get(attrs, "first_name"),
+      last_name: Map.get(attrs, :last_name) || Map.get(attrs, "last_name"),
+      email: Map.get(attrs, :email) || Map.get(attrs, "email"),
+      not_in_directory: true
+    }
+  end
+
+  ## Flags
+
+  defp box_flags(%{review_state: state} = box, rows, pages, threshold)
+       when state in @open_review_states do
+    row = Map.fetch!(rows, box.row_id)
+    page = Map.fetch!(pages, row.page_id)
+    low? = state == "unreadable" or low_score?(box.characters, threshold)
+    cut? = box.cuts != []
+
+    low_flags =
+      if low? do
+        key = {1, box.score, page.number, row.number, box.number}
+
+        [
+          {key,
+           %Flag{
+             kind: :low_score_amount,
+             score: box.score,
+             page: page,
+             row: row,
+             box: box,
+             read_value: box.read_amount
+           }}
+        ]
+      else
+        []
+      end
+
+    cut_flags =
+      if cut? do
+        key = {2, box.score, page.number, row.number, box.number}
+
+        [
+          {key,
+           %Flag{
+             kind: :cut_split_box,
+             score: box.score,
+             page: page,
+             row: row,
+             box: box,
+             read_value: box.read_amount
+           }}
+        ]
+      else
+        []
+      end
+
+    low_flags ++ cut_flags
+  end
+
+  defp box_flags(_box, _rows, _pages, _threshold), do: []
+
+  defp sid_flag(row, page) do
+    score = lowest_cell_score(row.cells)
+
+    {{3, score, page.number, row.number, 0},
+     %Flag{
+       kind: :handwritten_sid,
+       score: score,
+       page: page,
+       row: row,
+       read_value: row.sid
+     }}
+  end
+
+  defp duplicate_flags(scan) do
+    from(d in DuplicateFlag,
+      join: page in Page,
+      on: page.id == d.page_id,
+      join: matching in Page,
+      on: matching.id == d.matching_page_id,
+      where: page.scan_id == ^scan.id,
+      where: is_nil(d.decision),
+      where: is_nil(page.excluded_at) and is_nil(matching.excluded_at),
+      select: {d, page}
+    )
+    |> Repo.all()
+    |> Enum.map(fn {duplicate, page} ->
+      key = {4, -duplicate.match_share, page.number, 0, 0}
+
+      {key,
+       %Flag{
+         kind: :duplicate_page,
+         score: duplicate.match_share * 1.0,
+         page: page,
+         duplicate: duplicate
+       }}
+    end)
+  end
+
+  defp low_score?(characters, threshold) do
+    Enum.any?(characters, fn character ->
+      case character["score"] do
+        score when is_number(score) -> score < threshold
+        _ -> false
+      end
+    end)
+  end
+
+  defp lowest_cell_score(cells) do
+    cells
+    |> Enum.map(& &1["score"])
+    |> Enum.reject(&is_nil/1)
+    |> case do
+      [] -> nil
+      scores -> Enum.min(scores)
+    end
+  end
+
+  ## Duplicate detection
+
+  defp detect_duplicates(scan, scope) do
+    case Repo.transaction(fn -> run_duplicate_detection(scan, scope) end) do
+      {:ok, _result} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp run_duplicate_detection(scan, scope) do
+    current_pages =
+      Repo.all(
+        from p in Page,
+          where: p.scan_id == ^scan.id and is_nil(p.excluded_at),
+          order_by: p.number
+      )
+
+    candidates = duplicate_candidates(scope)
+    settings = Settings.get()
+    minimum = settings.duplicate_min_filled_boxes
+    required_share = settings.duplicate_match_share
+
+    Enum.each(current_pages, fn page ->
+      current = fingerprint(page.id, :read)
+
+      Enum.each(candidates, fn candidate ->
+        other = candidate.page
+
+        if comparable?(scan, page, other) do
+          earlier = fingerprint(other.id, fingerprint_mode(candidate.scan_status))
+
+          if length(earlier) >= minimum do
+            share = match_share(earlier, current)
+
+            if share >= required_share do
+              insert_duplicate_flag(page, other, share)
+            end
+          end
+        end
+      end)
+    end)
+  end
+
+  defp duplicate_candidates(:all) do
+    from(p in Page,
+      join: s in Scan,
+      on: s.id == p.scan_id,
+      where: s.status in ^@readable_statuses and is_nil(p.excluded_at),
+      select: %{page: p, scan_status: s.status}
+    )
+    |> Repo.all()
+  end
+
+  defp duplicate_candidates({:posted_since, uploaded_at}) do
+    from(p in Page,
+      join: s in Scan,
+      on: s.id == p.scan_id,
+      where:
+        s.status in ^@posted_statuses and s.posted_at >= ^uploaded_at and
+          is_nil(p.excluded_at),
+      select: %{page: p, scan_status: s.status}
+    )
+    |> Repo.all()
+  end
+
+  defp comparable?(scan, page, other) do
+    other.id != page.id and
+      (other.scan_id != scan.id or other.number < page.number)
+  end
+
+  defp fingerprint_mode(status) when status in @posted_statuses, do: :confirmed
+  defp fingerprint_mode(_status), do: :read
+
+  defp fingerprint(page_id, mode) do
+    rows = Repo.all(from r in Row, where: r.page_id == ^page_id)
+    row_ids = Enum.map(rows, & &1.id)
+    row_sids = Map.new(rows, &{&1.id, &1.sid})
+
+    (boxes_for(Purchase, row_ids) ++ boxes_for(CashPaidBoxRead, row_ids))
+    |> Enum.map(fn box ->
+      kind = if match?(%Purchase{}, box), do: :price_box, else: :cash_paid_box
+      {row_sids[box.row_id], kind, box.number, amount_key(box, mode)}
+    end)
+    |> Enum.reject(fn {_sid, _kind, _number, amount} -> is_nil(amount) end)
+  end
+
+  defp amount_key(box, :read), do: decimal_key(box.read_amount)
+
+  defp amount_key(box, :confirmed) do
+    if box.review_state in @posting_review_states, do: decimal_key(box.amount)
+  end
+
+  defp decimal_key(nil), do: nil
+  defp decimal_key(%Decimal{} = amount), do: Decimal.to_string(amount, :normal)
+
+  defp match_share(earlier, current) do
+    matched =
+      current
+      |> Enum.frequencies()
+      |> then(fn counts -> Enum.reduce(earlier, {0, counts}, &count_match/2) end)
+      |> elem(0)
+
+    div(matched * 100, length(earlier))
+  end
+
+  defp count_match(item, {matched, counts}) do
+    case Map.get(counts, item, 0) do
+      0 -> {matched, counts}
+      count -> {matched + 1, Map.put(counts, item, count - 1)}
+    end
+  end
+
+  defp insert_duplicate_flag(page, other, share) do
+    unless Repo.get_by(DuplicateFlag, page_id: page.id, matching_page_id: other.id) do
+      attrs = %{page_id: page.id, matching_page_id: other.id, match_share: share}
+
+      case Repo.insert(DuplicateFlag.changeset(%DuplicateFlag{}, attrs)) do
+        {:ok, _flag} -> :ok
+        {:error, changeset} -> Repo.rollback(changeset)
+      end
+    end
+  end
+
+  ## Decisions
+
+  defp editable(%Scan{id: id}) do
+    case Repo.get(Scan, id) do
+      %Scan{status: status} when status in @posted_statuses -> {:error, :posted}
+      %Scan{} -> :ok
+      nil -> {:error, :not_found}
+    end
+  end
+
+  defp fetch_box(%Scan{id: scan_id}, %Purchase{id: id}) do
+    fetch_box(scan_id, Purchase, id)
+  end
+
+  defp fetch_box(%Scan{id: scan_id}, %CashPaidBoxRead{id: id}) do
+    fetch_box(scan_id, CashPaidBoxRead, id)
+  end
+
+  defp fetch_box(scan_id, schema, id) do
+    query =
+      from b in schema,
+        join: r in Row,
+        on: r.id == b.row_id,
+        join: p in Page,
+        on: p.id == r.page_id,
+        where: p.scan_id == ^scan_id and b.id == ^id
+
+    case Repo.one(query) do
+      nil -> {:error, :not_found}
+      box -> {:ok, box}
+    end
+  end
+
+  defp update_box(%Purchase{} = box, attrs), do: Repo.update(Purchase.changeset(box, attrs))
+
+  defp update_box(%CashPaidBoxRead{} = box, attrs) do
+    Repo.update(CashPaidBoxRead.changeset(box, attrs))
+  end
+
+  defp parse_amount(%Decimal{} = amount), do: validate_amount(amount)
+
+  defp parse_amount(amount) when is_binary(amount) do
+    case Decimal.parse(String.trim(amount)) do
+      {decimal, ""} -> validate_amount(decimal)
+      _ -> {:error, invalid_amount("must be a number")}
+    end
+  end
+
+  defp validate_amount(%Decimal{} = amount) do
+    if Decimal.negative?(amount) do
+      {:error, invalid_amount("must not be negative")}
+    else
+      {:ok, amount}
+    end
+  end
+
+  defp invalid_amount(message) do
+    %Ecto.Changeset{data: %Purchase{}, params: %{}}
+    |> Ecto.Changeset.add_error(:amount, message)
+  end
+
+  defp fetch_row(%Scan{id: scan_id}, %Row{id: id}) do
+    query =
+      from r in Row,
+        join: p in Page,
+        on: p.id == r.page_id,
+        where: p.scan_id == ^scan_id and r.id == ^id
+
+    case Repo.one(query) do
+      nil -> {:error, :not_found}
+      row -> {:ok, row}
+    end
+  end
+
+  defp fetch_page(%Scan{id: scan_id}, %Page{id: id}) do
+    case Repo.get_by(Page, id: id, scan_id: scan_id) do
+      nil -> {:error, :not_found}
+      page -> {:ok, page}
+    end
+  end
+
+  defp fetch_staff(%Staff{} = staff), do: {:ok, staff}
+
+  defp fetch_staff(sid) when is_binary(sid) do
+    case Repo.get(Staff, Staff.normalize_sid(sid)) do
+      nil -> {:error, invalid_employee(sid)}
+      staff -> {:ok, staff}
+    end
+  end
+
+  defp invalid_employee(sid) do
+    %Ecto.Changeset{data: %Row{}, params: %{}}
+    |> Ecto.Changeset.add_error(:staff_sid, "does not match a staff member (%{sid})", sid: sid)
+  end
+
+  defp update_row(%Row{} = row, attrs), do: Repo.update(Row.changeset(row, attrs))
+
+  defp row_posts_boxes?(%Row{id: id}) do
+    Repo.exists?(from b in Purchase, where: b.row_id == ^id and b.review_state != "empty") or
+      Repo.exists?(
+        from b in CashPaidBoxRead,
+          where: b.row_id == ^id and b.review_state != "empty"
+      )
+  end
+
+  defp row_posts_boxes?(boxes) when is_list(boxes) do
+    Enum.any?(boxes, &(&1.review_state != "empty"))
+  end
+
+  defp fetch_duplicate_flag(%Scan{id: scan_id}, %DuplicateFlag{id: id}) do
+    query =
+      from d in DuplicateFlag,
+        join: p in Page,
+        on: p.id == d.page_id,
+        where: d.id == ^id and p.scan_id == ^scan_id,
+        select: {d, p}
+
+    case Repo.one(query) do
+      nil -> {:error, :not_found}
+      {duplicate, page} -> {:ok, duplicate, page}
+    end
+  end
+
+  defp set_duplicate_decision(%DuplicateFlag{} = duplicate, decision) do
+    Repo.update(DuplicateFlag.changeset(duplicate, %{decision: decision}))
+  end
+
+  defp release_duplicate_page(_scan, %Page{excluded_at: nil} = page), do: {:ok, page}
+
+  defp release_duplicate_page(scan, %Page{exclusion_reason: "duplicate"} = page) do
+    include_page(scan, page)
+  end
+
+  defp release_duplicate_page(_scan, page), do: {:ok, page}
+
+  defp exclusion_note(:other, note) when is_binary(note) do
+    case String.trim(note) do
+      "" -> {:error, :note_required}
+      note -> {:ok, note}
+    end
+  end
+
+  defp exclusion_note(:other, _note), do: {:error, :note_required}
+  defp exclusion_note(_reason, _note), do: {:ok, nil}
+
+  ## Post
+
+  defp post_blockers(scan) do
+    flag_blockers =
+      Enum.flat_map(list_flags(scan), fn
+        %Flag{kind: :duplicate_page, duplicate: duplicate} ->
+          [{:undecided_duplicate, duplicate}]
+
+        flag ->
+          [{:open_flag, flag}]
+      end)
+
+    flag_blockers ++ rows_without_staff(scan)
+  end
+
+  defp rows_without_staff(scan) do
+    from(r in Row,
+      join: p in Page,
+      on: p.id == r.page_id,
+      where: p.scan_id == ^scan.id,
+      where: is_nil(p.excluded_at) and is_nil(r.staff_sid),
+      order_by: [p.number, r.number]
+    )
+    |> Repo.all()
+    |> Enum.filter(&row_posts_boxes?/1)
+    |> Enum.map(&{:row_without_staff, &1})
+  end
+
+  defp do_post(scan, audit_context) do
+    Repo.transaction(fn ->
+      scan = Repo.get!(Scan, scan.id)
+
+      if scan.status != "in_review" do
+        Repo.rollback({:not_in_review, scan})
+      end
+
+      confirm_open_boxes!(scan)
+      insert_cash_payments!(scan, audit_context)
+
+      scan =
+        scan
+        |> Ecto.Changeset.change(
+          status: "posted",
+          posted_at: now(),
+          posted_by_id: actor_id(audit_context)
+        )
+        |> Repo.update!()
+
+      Audit.log!(audit_context, "app.scan_posted", %{scan_id: scan.id})
+      Repo.get!(Scan, scan.id)
+    end)
+  end
+
+  # A box that was never flagged is accepted at its read amount. Marking it
+  # confirmed at Post keeps the one review state meaningful and keeps the
+  # balance query from guessing.
+  defp confirm_open_boxes!(scan) do
+    from(b in Purchase,
+      join: r in Row,
+      on: r.id == b.row_id,
+      join: p in Page,
+      on: p.id == r.page_id,
+      where: p.scan_id == ^scan.id and b.review_state == "open"
+    )
+    |> Repo.all()
+    |> Enum.each(fn box ->
+      Repo.update!(Purchase.changeset(box, %{review_state: "confirmed", amount: box.read_amount}))
+    end)
+
+    from(b in CashPaidBoxRead,
+      join: r in Row,
+      on: r.id == b.row_id,
+      join: p in Page,
+      on: p.id == r.page_id,
+      where: p.scan_id == ^scan.id and b.review_state == "open"
+    )
+    |> Repo.all()
+    |> Enum.each(fn box ->
+      Repo.update!(
+        CashPaidBoxRead.changeset(box, %{review_state: "confirmed", amount: box.read_amount})
+      )
+    end)
+  end
+
+  defp insert_cash_payments!(scan, audit_context) do
+    from(b in CashPaidBoxRead,
+      join: r in Row,
+      on: r.id == b.row_id,
+      join: p in Page,
+      on: p.id == r.page_id,
+      where: p.scan_id == ^scan.id,
+      where: is_nil(p.excluded_at) and b.review_state in ^@posting_review_states,
+      where: not is_nil(b.amount),
+      select: {b, r.staff_sid}
+    )
+    |> Repo.all()
+    |> Enum.each(fn {box, staff_sid} ->
+      attrs = %{
+        staff_sid: staff_sid,
+        amount: box.amount,
+        method: "cash",
+        received_on: scan.collected_on,
+        recorded_by_id: actor_id(audit_context),
+        row_id: box.row_id
+      }
+
+      %Payment{}
+      |> Payment.changeset(attrs)
+      |> Repo.insert!()
+    end)
+  end
+
+  ## Balance query
+
+  defp purchases_total_query(as_of) do
+    query =
+      from(pu in Purchase,
+        join: r in Row,
+        on: r.id == pu.row_id,
+        join: p in Page,
+        on: p.id == r.page_id,
+        join: s in Scan,
+        on: s.id == p.scan_id,
+        where: is_nil(p.excluded_at) and s.status in ^@posted_statuses,
+        where: pu.review_state in ^@posting_review_states,
+        where: not is_nil(pu.amount) and not is_nil(r.staff_sid),
+        group_by: r.staff_sid,
+        select: %{staff_sid: r.staff_sid, amount: sum(pu.amount), direction: 1}
+      )
+
+    if as_of do
+      where(query, [pu, r, p, s], s.collected_on <= ^as_of)
+    else
+      query
+    end
+  end
+
+  defp payments_total_query(as_of) do
+    query =
+      from(pay in Payment,
+        left_join: r in Row,
+        on: r.id == pay.row_id,
+        left_join: p in Page,
+        on: p.id == r.page_id,
+        where: is_nil(pay.row_id) or is_nil(p.excluded_at),
+        group_by: pay.staff_sid,
+        select: %{staff_sid: pay.staff_sid, amount: sum(pay.amount), direction: -1}
+      )
+
+    if as_of do
+      where(query, [pay], pay.received_on <= ^as_of)
+    else
+      query
+    end
+  end
+
+  defp adjustments_total_query(as_of) do
+    query =
+      from(a in Adjustment,
+        group_by: a.staff_sid,
+        select: %{staff_sid: a.staff_sid, amount: sum(a.amount), direction: 1}
+      )
+
+    if as_of do
+      where(query, [a], a.entry_date <= ^as_of)
+    else
+      query
+    end
+  end
+
+  ## Small helpers
+
+  defp boxes_for(_schema, []), do: []
+
+  defp boxes_for(schema, row_ids) do
+    Repo.all(from b in schema, where: b.row_id in ^row_ids)
+  end
+
+  defp confident_cells?([], _threshold), do: false
+
+  defp confident_cells?(cells, threshold) do
+    Enum.all?(cells, fn cell ->
+      char = cell["char"]
+      score = cell["score"]
+
+      is_binary(char) and is_number(score) and score >= threshold
+    end)
+  end
+
+  defp complete_sid?(sid) when is_binary(sid) do
+    byte_size(sid) == 7 and not String.contains?(sid, "?")
+  end
+
+  defp complete_sid?(_sid), do: false
+
+  defp sid_of(%Staff{sid: sid}), do: sid
+  defp sid_of(sid) when is_binary(sid), do: Staff.normalize_sid(sid)
+
+  defp actor_id(%AuditLog{user_id: nil, user: %{id: id}}), do: id
+  defp actor_id(%AuditLog{user_id: id}), do: id
+
+  defp now, do: DateTime.utc_now() |> DateTime.truncate(:second)
+end

@@ -37,7 +37,12 @@ config :chathams, Chathams.Storage,
 
 # Oban never runs a job on its own in tests. The job tests call
 # `Oban.Testing.perform_job/3`, and the upload tests assert the enqueued job.
-config :chathams, Oban, testing: :manual, queues: [scan_reading: 1]
+# `testing: :manual` disables plugins too, so the dev cron entry never fires
+# behind a test.
+config :chathams, Oban,
+  testing: :manual,
+  queues: [scan_reading: 1, scan_expiry: 1],
+  plugins: []
 
 # The PDF reader is slow; job and upload tests run on this stub
 # and seam 2 tests start from page reads.

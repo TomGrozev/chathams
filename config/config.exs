@@ -27,8 +27,17 @@ config :chathams, Chathams.Storage,
   root: Path.expand("../tmp/scan_storage", __DIR__)
 
 # Oban owns background work. Queues are here so dev and test start; deploy
-# config sets the time zone and the production queue sizes.
-config :chathams, Oban, repo: Chathams.Repo, queues: [scan_reading: 2]
+# config sets the time zone and the production queue sizes. Scan expiry runs
+# once a day; a test replaces the crontab with no plugins so nothing fires.
+config :chathams, Oban,
+  repo: Chathams.Repo,
+  queues: [scan_reading: 2, scan_expiry: 1],
+  plugins: [
+    {Oban.Plugins.Cron,
+     crontab: [
+       {"0 3 * * *", Chathams.Scans.ExpiryWorker}
+     ]}
+  ]
 
 # The Directory. The sid attribute is one deploy setting; `Chathams.Directory`
 # is the only reader of it. Test config swaps the adapter for the in-memory one.

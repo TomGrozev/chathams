@@ -18,6 +18,10 @@ defmodule Chathams.Scans.Page do
           status: String.t() | nil,
           image_key: String.t() | nil,
           read: map(),
+          excluded_at: DateTime.t() | nil,
+          excluded_by_id: integer() | nil,
+          exclusion_reason: String.t() | nil,
+          exclusion_note: String.t() | nil,
           inserted_at: DateTime.t() | nil,
           updated_at: DateTime.t() | nil
         }
@@ -28,6 +32,10 @@ defmodule Chathams.Scans.Page do
     field :status, :string
     field :image_key, :string
     field :read, :map, default: %{}
+    field :excluded_at, :utc_datetime
+    belongs_to :excluded_by, Blank.Accounts.User
+    field :exclusion_reason, :string
+    field :exclusion_note, :string
 
     timestamps(type: :utc_datetime)
   end
@@ -36,7 +44,17 @@ defmodule Chathams.Scans.Page do
   @spec changeset(t(), map()) :: Ecto.Changeset.t()
   def changeset(page, attrs) do
     page
-    |> cast(attrs, [:scan_id, :number, :status, :image_key, :read])
+    |> cast(attrs, [
+      :scan_id,
+      :number,
+      :status,
+      :image_key,
+      :read,
+      :excluded_at,
+      :excluded_by_id,
+      :exclusion_reason,
+      :exclusion_note
+    ])
     |> validate_required([:scan_id, :number, :status, :image_key, :read])
     |> unique_constraint([:scan_id, :number])
     |> foreign_key_constraint(:scan_id)

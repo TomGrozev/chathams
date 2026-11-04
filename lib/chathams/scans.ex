@@ -14,9 +14,11 @@ defmodule Chathams.Scans do
   import Ecto.Query, warn: false
 
   alias Blank.Audit.AuditLog
+  alias Chathams.Clock
   alias Chathams.Repo
   alias Chathams.Scan.{BoxRead, CellRead, PageRead, RowRead}
   alias Chathams.Scans.{Page, Scan}
+  alias Chathams.Settings
   alias Chathams.Storage
 
   @topic "scans"
@@ -160,6 +162,57 @@ defmodule Chathams.Scans do
       end
     else
       {:error, :posted}
+    end
+  end
+
+  @doc """
+  Deletes the stored files of every posted scan older than the retention
+  period and marks each one `expired`.
+
+  The retention period is read from settings on every call. Only scans in
+  `posted` are selected, so an unposted scan never expires, an already expired
+  scan is left alone, and a repeat run costs nothing. When one scan's files
+  cannot be deleted, it stays `posted` and is listed in `:failed`; the run
+  carries on with the rest.
+
+  Returns the scans that expired and the ones that failed with their reason.
+  """
+  @spec expire_files(Date.t()) :: %{expired: [Scan.t()], failed: [{Scan.t(), term()}]}
+  def expire_files(today \\ Clock.today()) do
+    cutoff = Date.add(today, -Settings.get(:scan_retention_days))
+
+    from(s in Scan,
+      where: s.status == "posted",
+      where: not is_nil(s.posted_at),
+      where:
+        fragment(
+          "((? AT TIME ZONE 'UTC') AT TIME ZONE ?)::date < ?",
+          s.posted_at,
+          ^Clock.zone(),
+          ^cutoff
+        )
+    )
+    |> Repo.all()
+    |> Enum.reduce(%{expired: [], failed: []}, &collect_expiry/2)
+  end
+
+  defp collect_expiry(scan, result) do
+    case expire_scan(scan) do
+      {:ok, expired} -> %{result | expired: [expired | result.expired]}
+      {:error, reason} -> %{result | failed: [{scan, reason} | result.failed]}
+    end
+  end
+
+  defp expire_scan(scan) do
+    scan = Repo.preload(scan, :pages)
+
+    with :ok <- Storage.delete_many(files(scan)),
+         {:ok, expired} <-
+           scan
+           |> Ecto.Changeset.change(status: "expired", files_expired_at: now())
+           |> Repo.update() do
+      broadcast_change(expired)
+      {:ok, expired}
     end
   end
 

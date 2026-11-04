@@ -188,12 +188,12 @@ if config_env() == :prod do
 
   # ## Background jobs
   #
-  # Oban owns background work. Reading a scan runs here, two jobs per host;
-  # the cron entries and reminder schedule belong to the tickets that add them.
+  # Oban owns background work. Reading a scan runs here, two jobs per host,
+  # and the daily expiry run has its own single queue.
   config :chathams, Oban,
     repo: Chathams.Repo,
     timezone: optional_env.("TIME_ZONE", "Etc/UTC"),
-    queues: [scan_reading: 2]
+    queues: [scan_reading: 2, scan_expiry: 1]
 
   config :chathams, :dns_cluster_query, System.get_env("DNS_CLUSTER_QUERY")
 

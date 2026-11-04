@@ -96,6 +96,17 @@ defmodule ChathamsWeb.Admin.ScanLiveTest do
     assert has_element?(view, "#scan-failure-#{failed.id}", "bad pdf")
   end
 
+  test "an expired scan says its files were deleted and the records stay", %{conn: conn} do
+    expired =
+      scan_fixture(%{status: "expired", files_expired_at: ~U[2026-10-01 12:00:00Z]})
+
+    {:ok, view, _html} = live(conn, "/admin/scans/#{expired.id}")
+
+    assert has_element?(view, "#scan-expired", "files were deleted on 2026-10-01")
+    assert has_element?(view, "#scan-expired", "records and balances stay")
+    assert has_element?(view, "#scan-status-#{expired.id}", "Expired")
+  end
+
   test "a failed reading shows Retry and Delete; retry moves it back to reading", %{conn: conn} do
     failed = scan_fixture(%{status: "failed", read_error: "Reading failed: bad pdf"})
 

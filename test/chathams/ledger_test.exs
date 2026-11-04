@@ -1,0 +1,612 @@
+defmodule Chathams.LedgerTest do
+  # Not async: the Directory test adapter is a named process and the DB sandbox
+  # is shared.
+  use Chathams.DataCase, async: false
+
+  import Chathams.AccountsFixtures
+  import Chathams.DirectoryFixtures
+  import Chathams.ScansFixtures
+
+  alias Chathams.Accounts
+  alias Chathams.Ledger
+  alias Chathams.Ledger.{Adjustment, CashPaidBoxRead, Flag, Payment, Purchase}
+  alias Chathams.Scan.{BoxRead, CellRead, PageRead, RowRead}
+  alias Chathams.Scans
+
+  setup do
+    start_supervised!(Chathams.Directory.InMemory)
+    :ok
+  end
+
+  describe "ingest_scan/1" do
+    test "writes a row, a purchase and a cash paid box read, and skips an empty box" do
+      staff = staff_fixture()
+
+      reads = [
+        page(1, [
+          present_row(1, staff.sid,
+            boxes: [
+              price_box(1, "2.50", score: 0.4),
+              price_box(2, nil),
+              cash_box(1, "5.00", score: 0.4)
+            ]
+          )
+        ])
+      ]
+
+      scan = scan_with(reads)
+      assert {:ok, ingested} = Ledger.ingest_scan(scan)
+      assert ingested.status == "in_review"
+
+      flags = Ledger.list_flags(ingested)
+      assert Enum.all?(flags, &(&1.kind == :low_score_amount))
+
+      assert Enum.any?(flags, fn flag ->
+               match?(
+                 %Flag{
+                   kind: :low_score_amount,
+                   box: %Purchase{number: 1},
+                   read_value: %Decimal{}
+                 },
+                 flag
+               )
+             end)
+
+      assert Enum.any?(flags, fn flag ->
+               match?(
+                 %Flag{
+                   kind: :low_score_amount,
+                   box: %CashPaidBoxRead{number: 1},
+                   read_value: %Decimal{}
+                 },
+                 flag
+               )
+             end)
+
+      refute Enum.any?(flags, &match?(%Flag{box: %Purchase{number: 2}}, &1))
+    end
+
+    test "matches a confident printed row and a confident blank row to staff" do
+      staff = staff_fixture()
+
+      reads = [
+        page(1, [
+          printed_row(1, staff.sid, boxes: [price_box(1, "1.00")]),
+          present_row(2, staff.sid, boxes: [price_box(1, "2.00")])
+        ])
+      ]
+
+      assert {:ok, scan} = Ledger.ingest_scan(scan_with(reads))
+
+      assert Ledger.list_flags(scan) == []
+    end
+
+    test "imports a confident blank row from the Directory" do
+      entry = entry_fixture()
+
+      reads = [
+        page(1, [present_row(1, entry.sid, boxes: [price_box(1, "2.00")])])
+      ]
+
+      assert {:ok, scan} = Ledger.ingest_scan(scan_with(reads))
+      assert Ledger.list_flags(scan) == []
+
+      staff = Accounts.get_staff!(entry.sid)
+      assert staff.first_name == entry.first_name
+      assert staff.email == entry.email
+      refute staff.not_in_directory
+    end
+
+    test "leaves a low-confidence handwritten sid as a flag" do
+      reads = [
+        page(1, [
+          present_row(1, "ZZZ9999",
+            cells: cells("ZZZ9999", 0.4),
+            boxes: [price_box(1, "2.00")]
+          )
+        ])
+      ]
+
+      assert {:ok, scan} = Ledger.ingest_scan(scan_with(reads))
+
+      assert [%Flag{kind: :handwritten_sid, read_value: "ZZZ9999", score: 0.4}] =
+               Ledger.list_flags(scan)
+    end
+
+    test "flags a printed row whose QR code did not read" do
+      reads = [page(1, [printed_row(1, "???????", boxes: [price_box(1, "2.00")])])]
+
+      assert {:ok, scan} = Ledger.ingest_scan(scan_with(reads))
+
+      assert [%Flag{kind: :handwritten_sid, read_value: "???????"}] = Ledger.list_flags(scan)
+    end
+  end
+
+  describe "list_flags/1" do
+    test "returns one list in the spec order, page flags first" do
+      staff = staff_fixture()
+
+      reads = [
+        page(1, [], status: :missing_markers),
+        page(2, [
+          printed_row(1, staff.sid,
+            boxes: [
+              price_box(1, "1.00", score: 0.5),
+              price_box(2, "2.00", score: 0.95, cuts: [10])
+            ]
+          ),
+          present_row(2, "ZZZ9999",
+            cells: cells("ZZZ9999", 0.4),
+            boxes: [price_box(1, "3.00")]
+          )
+        ])
+      ]
+
+      assert {:ok, scan} = Ledger.ingest_scan(scan_with(reads))
+
+      assert Enum.map(Ledger.list_flags(scan), & &1.kind) == [
+               :page_flag,
+               :low_score_amount,
+               :cut_split_box,
+               :handwritten_sid
+             ]
+    end
+
+    test "orders low-score reads worst first" do
+      staff = staff_fixture()
+
+      reads = [
+        page(1, [
+          printed_row(1, staff.sid,
+            boxes: [
+              price_box(1, "1.00", score: 0.8),
+              price_box(2, "2.00", score: 0.5)
+            ]
+          )
+        ])
+      ]
+
+      assert {:ok, scan} = Ledger.ingest_scan(scan_with(reads))
+
+      assert [%Flag{box: %Purchase{number: 2}}, %Flag{box: %Purchase{number: 1}}] =
+               Ledger.list_flags(scan)
+    end
+
+    test "flags a page that matches an earlier page and closes on a decision" do
+      staff = staff_fixture()
+
+      reads = [
+        page(1, [
+          printed_row(1, staff.sid,
+            boxes: [
+              price_box(1, "1.00"),
+              price_box(2, "2.00"),
+              price_box(3, "3.00")
+            ]
+          )
+        ])
+      ]
+
+      first = scan_with(reads, %{original_file_name: "first.pdf"})
+      assert {:ok, _first} = Ledger.ingest_scan(first)
+
+      second = scan_with(reads, %{original_file_name: "second.pdf"})
+      assert {:ok, second} = Ledger.ingest_scan(second)
+
+      assert [%Flag{kind: :duplicate_page, duplicate: duplicate}] = Ledger.list_flags(second)
+      assert duplicate.match_share == 100
+
+      assert {:ok, _} = Ledger.decide_duplicate(second, duplicate, :keep)
+      assert Ledger.list_flags(second) == []
+    end
+  end
+
+  describe "box decisions" do
+    test "confirm, save, empty and unreadable" do
+      staff = staff_fixture()
+
+      reads = [
+        page(1, [
+          printed_row(1, staff.sid, boxes: [price_box(1, "2.50", score: 0.4)])
+        ])
+      ]
+
+      assert {:ok, scan} = Ledger.ingest_scan(scan_with(reads))
+      assert [%Flag{box: box}] = Ledger.list_flags(scan)
+
+      assert {:ok, %Purchase{} = box} = Ledger.confirm_box(scan, box)
+      assert Decimal.equal?(box.amount, Decimal.new("2.50"))
+      assert Ledger.list_flags(scan) == []
+
+      assert {:ok, %Purchase{} = box} = Ledger.save_box_amount(scan, box, "4.30")
+      assert Decimal.equal?(box.amount, Decimal.new("4.30"))
+
+      assert {:error, %Ecto.Changeset{}} = Ledger.save_box_amount(scan, box, "nope")
+      assert {:error, %Ecto.Changeset{}} = Ledger.save_box_amount(scan, box, "-1.00")
+      assert {:error, %Ecto.Changeset{}} = Ledger.save_box_amount(scan, box, "")
+
+      assert {:ok, %Purchase{review_state: "unreadable"}} =
+               Ledger.mark_box_unreadable(scan, box)
+
+      assert [_flag] = Ledger.list_flags(scan)
+
+      assert {:ok, %Purchase{review_state: "empty", amount: nil}} =
+               Ledger.mark_box_empty(scan, box)
+
+      assert Ledger.list_flags(scan) == []
+    end
+  end
+
+  describe "row decisions" do
+    test "matches a row to an existing staff member by sid" do
+      staff = staff_fixture()
+
+      reads = [
+        page(1, [printed_row(1, "ZZZ9999", boxes: [price_box(1, "2.00")])])
+      ]
+
+      assert {:ok, scan} = Ledger.ingest_scan(scan_with(reads))
+      assert [%Flag{row: row}] = Ledger.list_flags(scan)
+
+      assert {:ok, matched} = Ledger.match_row(scan, row, String.downcase(staff.sid))
+      assert matched.staff_sid == staff.sid
+      assert Ledger.list_flags(scan) == []
+    end
+
+    test "imports the chosen Directory entry and clears its mark" do
+      entry = entry_fixture()
+
+      reads = [
+        page(1, [printed_row(1, "ZZZ9999", boxes: [price_box(1, "2.00")])])
+      ]
+
+      assert {:ok, scan} = Ledger.ingest_scan(scan_with(reads))
+      assert [%Flag{row: row}] = Ledger.list_flags(scan)
+
+      assert {:ok, matched} = Ledger.import_row_from_directory(scan, row, entry)
+      assert matched.staff_sid == entry.sid
+      assert matched.sid == entry.sid
+      refute Accounts.get_staff!(entry.sid).not_in_directory
+      assert Ledger.list_flags(scan) == []
+    end
+
+    test "creates a staff member not in the Directory from a blank row" do
+      reads = [
+        page(1, [
+          present_row(1, "NEW0001", cells: cells("NEW0001", 0.4), boxes: [price_box(1, "2.00")])
+        ])
+      ]
+
+      assert {:ok, scan} = Ledger.ingest_scan(scan_with(reads))
+      assert [%Flag{row: row}] = Ledger.list_flags(scan)
+
+      assert {:ok, matched} =
+               Ledger.create_staff_for_row(scan, row, %{
+                 sid: "NEW0002",
+                 first_name: "Ada",
+                 last_name: "Lovelace"
+               })
+
+      assert matched.staff_sid == "NEW0002"
+      assert matched.sid == "NEW0002"
+      assert Accounts.get_staff!("NEW0002").not_in_directory
+      assert Ledger.list_flags(scan) == []
+    end
+
+    test "leaves a row with no filled boxes alone" do
+      reads = [page(1, [printed_row(1, "???????", boxes: [])])]
+
+      assert {:ok, scan} = Ledger.ingest_scan(scan_with(reads))
+      assert Ledger.list_flags(scan) == []
+
+      [row] =
+        Repo.all(
+          from(r in Chathams.Ledger.Row,
+            where: r.page_id == ^hd(Scans.get_scan_with_pages!(scan.id).pages).id
+          )
+        )
+
+      assert {:ok, unchanged} = Ledger.match_row(scan, row, "NOPE999")
+      assert unchanged.staff_sid == nil
+    end
+  end
+
+  describe "page exclusions" do
+    test "requires a note for other, hides the page flags and includes again" do
+      reads = [page(1, [printed_row(1, "???????", boxes: [price_box(1, "2.00")])])]
+      assert {:ok, scan} = Ledger.ingest_scan(scan_with(reads))
+      page = hd(Scans.get_scan_with_pages!(scan.id).pages)
+
+      assert {:error, :note_required} = Ledger.exclude_page(scan, page, :other)
+      assert [_flag] = Ledger.list_flags(scan)
+
+      assert {:ok, excluded} = Ledger.exclude_page(scan, page, :other, note: "torn page")
+      assert excluded.excluded_at
+      assert excluded.exclusion_reason == "other"
+      assert excluded.exclusion_note == "torn page"
+      assert Ledger.list_flags(scan) == []
+
+      assert {:ok, included} = Ledger.include_page(scan, excluded)
+      assert included.excluded_at == nil
+      assert [_flag] = Ledger.list_flags(scan)
+    end
+  end
+
+  describe "post_scan/2" do
+    test "refuses while a flag is open and writes nothing" do
+      staff = staff_fixture()
+
+      reads = [
+        page(1, [
+          printed_row(1, staff.sid, boxes: [price_box(1, "2.50", score: 0.4)])
+        ])
+      ]
+
+      assert {:ok, scan} = Ledger.ingest_scan(scan_with(reads))
+
+      assert {:error, {:blocked, blockers}} = Ledger.post_scan(scan)
+      assert Enum.any?(blockers, &match?({:open_flag, %Flag{kind: :low_score_amount}}, &1))
+
+      assert Repo.get!(Chathams.Scans.Scan, scan.id).status == "in_review"
+      assert Repo.aggregate(Payment, :count) == 0
+    end
+
+    test "refuses a row with filled boxes and no staff member" do
+      reads = [page(1, [printed_row(1, "ZZZ9999", boxes: [price_box(1, "2.00")])])]
+      assert {:ok, scan} = Ledger.ingest_scan(scan_with(reads))
+
+      assert {:error, {:blocked, blockers}} = Ledger.post_scan(scan)
+      assert Enum.any?(blockers, &match?({:open_flag, %Flag{kind: :handwritten_sid}}, &1))
+      assert Enum.any?(blockers, &match?({:row_without_staff, _row}, &1))
+    end
+
+    test "posts in one transaction with cash payments and read-only amounts" do
+      staff = staff_fixture()
+
+      reads = [
+        page(1, [
+          printed_row(1, staff.sid, boxes: [price_box(1, "10.00"), cash_box(1, "4.00")])
+        ])
+      ]
+
+      assert {:ok, scan} = Ledger.ingest_scan(scan_with(reads, %{collected_on: ~D[2026-11-01]}))
+      assert Ledger.list_flags(scan) == []
+
+      assert {:ok, posted} = Ledger.post_scan(scan)
+      assert posted.status == "posted"
+      assert posted.posted_at
+
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("6.00"))
+
+      purchase =
+        Repo.one(
+          from(p in Purchase,
+            where: p.row_id == ^hd(Scans.get_scan_with_pages!(posted.id).pages).id
+          )
+        )
+
+      assert {:error, :posted} = Ledger.confirm_box(posted, purchase)
+
+      assert {:error, {:not_in_review, _scan}} = Ledger.post_scan(posted)
+    end
+
+    test "runs the duplicate check again at Post against scans posted since upload" do
+      staff = staff_fixture()
+
+      reads = [
+        page(1, [
+          printed_row(1, staff.sid,
+            boxes: [
+              price_box(1, "1.00"),
+              price_box(2, "2.00"),
+              price_box(3, "3.00")
+            ]
+          )
+        ])
+      ]
+
+      earlier = scan_with(reads, %{original_file_name: "earlier.pdf"})
+      assert {:ok, earlier} = Ledger.ingest_scan(earlier)
+
+      later = scan_with(reads, %{original_file_name: "later.pdf"})
+      assert {:ok, later} = Ledger.ingest_scan(later)
+
+      assert [%Flag{duplicate: duplicate}] = Ledger.list_flags(later)
+      assert {:ok, _} = Ledger.decide_duplicate(later, duplicate, :keep)
+      assert {:ok, _posted} = Ledger.post_scan(later)
+
+      assert {:error, {:blocked, blockers}} = Ledger.post_scan(earlier)
+      assert Enum.any?(blockers, &match?({:undecided_duplicate, _flag}, &1))
+    end
+  end
+
+  describe "balances/1 and balance/2" do
+    test "adds purchases and adjustments and subtracts payments, as of a date" do
+      staff = staff_fixture()
+      other = staff_fixture()
+      zero = staff_fixture()
+
+      reads = [
+        page(1, [
+          printed_row(1, staff.sid, boxes: [price_box(1, "10.00"), cash_box(1, "4.00")])
+        ])
+      ]
+
+      assert {:ok, scan} =
+               Ledger.ingest_scan(scan_with(reads, %{collected_on: ~D[2026-11-01]}))
+
+      assert {:ok, _posted} = Ledger.post_scan(scan)
+
+      adjustment!(other.sid, "2.00", ~D[2026-11-03])
+      payment!(other.sid, "3.00", ~D[2026-11-02])
+
+      balances = Ledger.balances()
+      assert Decimal.equal?(balances[staff.sid], Decimal.new("6.00"))
+      assert Decimal.equal?(balances[other.sid], Decimal.new("-1.00"))
+      refute Map.has_key?(balances, zero.sid)
+
+      assert Decimal.equal?(Ledger.balance(zero), Decimal.new("0.00"))
+      assert Decimal.equal?(Ledger.balance(staff.sid), balances[staff.sid])
+
+      assert Ledger.balances(~D[2026-10-31]) == %{}
+
+      as_of_two = Ledger.balances(~D[2026-11-02])
+      assert Decimal.equal?(as_of_two[staff.sid], Decimal.new("6.00"))
+      assert Decimal.equal?(as_of_two[other.sid], Decimal.new("-3.00"))
+    end
+
+    test "an excluded page drops out of the balance, before or after Post" do
+      staff = staff_fixture()
+
+      reads = [
+        page(1, [
+          printed_row(1, staff.sid, boxes: [price_box(1, "10.00"), cash_box(1, "4.00")])
+        ])
+      ]
+
+      assert {:ok, scan} = Ledger.ingest_scan(scan_with(reads))
+      assert {:ok, posted} = Ledger.post_scan(scan)
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("6.00"))
+
+      page = hd(Scans.get_scan_with_pages!(posted.id).pages)
+      assert {:ok, _excluded} = Ledger.exclude_page(posted, page, :blank_page)
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("0.00"))
+
+      assert {:ok, _included} =
+               Ledger.include_page(posted, Repo.get!(Chathams.Scans.Page, page.id))
+
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("6.00"))
+    end
+  end
+
+  describe "collections and periods" do
+    test "are derived from collection dates, newest first, with the first period open" do
+      scan_fixture(%{collected_on: ~D[2026-10-15], original_file_name: "a.pdf"})
+      scan_fixture(%{collected_on: ~D[2026-10-15], original_file_name: "b.pdf"})
+      scan_fixture(%{collected_on: ~D[2026-10-01], original_file_name: "c.pdf"})
+      scan_fixture(%{collected_on: ~D[2026-09-01], original_file_name: "d.pdf", status: "failed"})
+
+      assert [newest, oldest] = Ledger.list_collections()
+
+      assert newest.collected_on == ~D[2026-10-15]
+
+      assert newest.period == %Chathams.Ledger.Period{
+               from: ~D[2026-10-01],
+               through: ~D[2026-10-15]
+             }
+
+      assert length(newest.scans) == 2
+
+      assert oldest.collected_on == ~D[2026-10-01]
+      assert oldest.period == %Chathams.Ledger.Period{from: nil, through: ~D[2026-10-01]}
+      assert length(oldest.scans) == 1
+
+      assert Ledger.period_for(~D[2026-10-15]) ==
+               %Chathams.Ledger.Period{from: ~D[2026-10-01], through: ~D[2026-10-15]}
+
+      assert Ledger.period_for(~D[2026-10-01]) ==
+               %Chathams.Ledger.Period{from: nil, through: ~D[2026-10-01]}
+    end
+  end
+
+  ## Page read helpers
+
+  defp scan_with(reads, attrs \\ %{}) do
+    scan = scan_fixture(attrs)
+    :ok = Scans.record_reading(scan, reads)
+    Scans.get_scan_with_pages!(scan.id)
+  end
+
+  defp page(number, rows, opts \\ []) do
+    %PageRead{
+      number: number,
+      status: Keyword.get(opts, :status, :ok),
+      image: <<137, 80, 78, 71, number>>,
+      width_px: 2480,
+      height_px: 3508,
+      dpi: 300,
+      template: Chathams.Sheet.Template,
+      template_version: 1,
+      markers: [],
+      rows: rows
+    }
+  end
+
+  defp printed_row(number, sid, opts) do
+    %RowRead{
+      number: number,
+      kind: :printed,
+      sid: sid,
+      sid_source: :qr_code,
+      cells: [],
+      boxes: Keyword.get(opts, :boxes, [])
+    }
+  end
+
+  defp present_row(number, sid, opts) do
+    %RowRead{
+      number: number,
+      kind: :blank,
+      sid: sid,
+      sid_source: :sid_cells,
+      cells: Keyword.get(opts, :cells, cells(sid)),
+      boxes: Keyword.get(opts, :boxes, [])
+    }
+  end
+
+  defp cells(sid, score \\ 0.99) do
+    sid
+    |> String.graphemes()
+    |> Enum.with_index(1)
+    |> Enum.map(fn {char, position} ->
+      %CellRead{position: position, char: char, score: score, crop: nil}
+    end)
+  end
+
+  defp price_box(number, amount, opts \\ []) do
+    box(:price_box, number, amount, opts)
+  end
+
+  defp cash_box(number, amount, opts \\ []) do
+    box(:cash_paid_box, number, amount, opts)
+  end
+
+  defp box(kind, number, amount, opts) do
+    score = Keyword.get(opts, :score, 0.99)
+    characters = Keyword.get(opts, :characters, [%{char: "1", score: score, x_px: 0}])
+
+    %BoxRead{
+      kind: kind,
+      number: number,
+      amount: amount && Decimal.new(amount),
+      characters: characters,
+      score: score,
+      cuts: Keyword.get(opts, :cuts, []),
+      crop: <<1, 2, 3>>
+    }
+  end
+
+  ## Record setup for parts no ledger function writes yet
+
+  defp adjustment!(staff_sid, amount, entry_date) do
+    %Adjustment{}
+    |> Adjustment.changeset(%{
+      staff_sid: staff_sid,
+      amount: Decimal.new(amount),
+      reason: "test",
+      entry_date: entry_date
+    })
+    |> Repo.insert!()
+  end
+
+  defp payment!(staff_sid, amount, received_on) do
+    %Payment{}
+    |> Payment.changeset(%{
+      staff_sid: staff_sid,
+      amount: Decimal.new(amount),
+      method: "bank_transfer",
+      received_on: received_on
+    })
+    |> Repo.insert!()
+  end
+end

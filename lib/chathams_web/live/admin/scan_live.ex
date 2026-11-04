@@ -250,6 +250,10 @@ defmodule ChathamsWeb.Admin.ScanLive do
           <dd><.scan_status scan={@scan} /></dd>
         </dl>
 
+        <div :if={@scan.status == "expired"} id="scan-expired" class="mt-4 text-sm">
+          {expired_message(@scan)}
+        </div>
+
         <div :if={@scan.status == "failed"} id="scan-failure" class="mt-4">
           <p class="text-sm text-error">{@scan.read_error}</p>
         </div>
@@ -373,4 +377,14 @@ defmodule ChathamsWeb.Admin.ScanLive do
   defp status_text("expired"), do: "Expired"
   defp status_text("failed"), do: "Reading failed"
   defp status_text(status), do: status
+
+  defp expired_message(%{files_expired_at: nil}) do
+    "The scan files were deleted after the retention period. The records and balances stay."
+  end
+
+  defp expired_message(%{files_expired_at: expired_at}) do
+    date = Calendar.strftime(expired_at, "%Y-%m-%d")
+
+    "The scan files were deleted on #{date} after the retention period. The records and balances stay."
+  end
 end
