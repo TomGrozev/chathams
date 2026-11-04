@@ -69,7 +69,10 @@ defmodule Chathams.Scan.CnnTest do
     end
 
     test "returns one row per glyph in a single batched call" do
-      inputs = for {_label, image} <- Enum.take(EmnistFixtures.glyphs(:digits), 3), do: Cnn.preprocess(image)
+      inputs =
+        for {_label, image} <- Enum.take(EmnistFixtures.glyphs(:digits), 3),
+            do: Cnn.preprocess(image)
+
       batch = Nx.stack(inputs)
 
       probabilities = Cnn.probabilities(:digits, batch)
@@ -122,6 +125,7 @@ defmodule Chathams.Scan.CnnTest do
 
   defp assert_close(left, right, opts) do
     atol = Keyword.fetch!(opts, :atol)
+
     assert Nx.to_number(Nx.all_close(left, right, atol: atol)) == 1,
            "expected #{inspect(Nx.to_flat_list(left))} to be close to #{inspect(Nx.to_flat_list(right))}"
   end

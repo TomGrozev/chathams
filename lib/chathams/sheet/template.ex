@@ -8,6 +8,7 @@ defmodule Chathams.Sheet.Template do
   """
 
   @page %{width_mm: 297.0, height_mm: 210.0, orientation: :landscape}
+  @version 1
   @rows_per_page 8
   @marker_size_mm 10.0
   @marker_margin_mm 7.0
@@ -49,6 +50,15 @@ defmodule Chathams.Sheet.Template do
   @doc "The A4 landscape page size in millimetres."
   @spec page() :: map()
   def page, do: @page
+
+  @doc """
+  The template version.
+
+  It changes whenever a printed rectangle moves, so a stored page read records
+  the geometry that cut it.
+  """
+  @spec version() :: pos_integer()
+  def version, do: @version
 
   @doc "The number of rows on every page, printed or blank."
   @spec rows_per_page() :: pos_integer()

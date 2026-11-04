@@ -76,7 +76,13 @@ defmodule Mix.Tasks.Chathams.Cnn.Train do
   defp options(args) do
     {opts, rest, invalid} =
       OptionParser.parse(args,
-        strict: [epochs: :integer, samples: :integer, batch_size: :integer, seed: :integer, heads: :string]
+        strict: [
+          epochs: :integer,
+          samples: :integer,
+          batch_size: :integer,
+          seed: :integer,
+          heads: :string
+        ]
       )
 
     unless rest == [] and invalid == [] do
@@ -155,7 +161,8 @@ defmodule Mix.Tasks.Chathams.Cnn.Train do
     {digits_test_images, digits_test_labels} = split(dir, "digits", "test")
     {letters_test_images, letters_test_labels} = split(dir, "letters", "test")
 
-    {digit_images, digit_labels} = subsample(digits_train_images, digits_train_labels, opts.samples)
+    {digit_images, digit_labels} =
+      subsample(digits_train_images, digits_train_labels, opts.samples)
 
     {letter_images, letter_labels} =
       subsample(letters_train_images, letters_train_labels, opts.samples)
@@ -214,7 +221,8 @@ defmodule Mix.Tasks.Chathams.Cnn.Train do
 
     head
     |> Cnn.model()
-    |> Axon.Loop.trainer(:categorical_cross_entropy,
+    |> Axon.Loop.trainer(
+      :categorical_cross_entropy,
       Polaris.Optimizers.adam(learning_rate: 0.001),
       seed: opts.seed,
       log: 0
@@ -234,7 +242,9 @@ defmodule Mix.Tasks.Chathams.Cnn.Train do
     Stream.resource(
       # The last partial batch is dropped: EXLA compiles one function per batch
       # shape, so a short chunk would need a second compilation mid-epoch.
-      fn -> Enum.chunk_every(Enum.shuffle(0..(total - 1)), opts.batch_size, opts.batch_size, :discard) end,
+      fn ->
+        Enum.chunk_every(Enum.shuffle(0..(total - 1)), opts.batch_size, opts.batch_size, :discard)
+      end,
       fn
         [] ->
           {:halt, []}
