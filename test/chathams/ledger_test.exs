@@ -779,6 +779,91 @@ defmodule Chathams.LedgerTest do
     end
   end
 
+  describe "staff_history/1" do
+    test "groups one staff member's posted records by collection, newest first, with closing balances" do
+      staff = staff_fixture()
+      other = staff_fixture()
+
+      first =
+        [
+          page(1, [
+            printed_row(1, staff.sid,
+              boxes: [price_box(1, "2.50"), price_box(2, "1.20"), cash_box(1, "1.00")]
+            ),
+            printed_row(2, other.sid, boxes: [price_box(1, "9.99")])
+          ])
+        ]
+        |> scan_with(%{collected_on: ~D[2026-10-01]})
+
+      assert {:ok, first} = Ledger.ingest_scan(first)
+      assert {:ok, _posted} = Ledger.post_scan(first)
+
+      {:ok, transfer} =
+        Ledger.record_payment(%{
+          staff_sid: staff.sid,
+          amount: "2.00",
+          method: "bank_transfer",
+          received_on: ~D[2026-10-10]
+        })
+
+      second =
+        [page(1, [printed_row(1, staff.sid, boxes: [price_box(1, "3.00")])])]
+        |> scan_with(%{collected_on: ~D[2026-10-15], original_file_name: "second.pdf"})
+
+      assert {:ok, second} = Ledger.ingest_scan(second)
+      assert {:ok, _posted} = Ledger.post_scan(second)
+
+      {:ok, adjustment} =
+        Ledger.record_adjustment(%{
+          staff_sid: staff.sid,
+          amount: "0.50",
+          reason: "Missed a coffee",
+          entry_date: ~D[2026-10-20]
+        })
+
+      {:ok, late} =
+        Ledger.record_payment(%{
+          staff_sid: staff.sid,
+          amount: "5.00",
+          method: "bank_transfer",
+          received_on: ~D[2026-10-25]
+        })
+
+      assert [open, newest, oldest] = Ledger.staff_history(staff)
+
+      assert open.collected_on == nil
+      assert open.purchases == []
+      assert Enum.map(open.payments, & &1.id) == [late.id]
+      assert Enum.map(open.adjustments, & &1.id) == [adjustment.id]
+      assert Decimal.equal?(open.closing_balance, Decimal.new("-0.80"))
+
+      assert newest.collected_on == ~D[2026-10-15]
+      assert amounts(newest.purchases) == ["3.00"]
+      assert Enum.map(newest.payments, & &1.id) == [transfer.id]
+      assert newest.adjustments == []
+      assert Decimal.equal?(newest.closing_balance, Decimal.new("3.70"))
+
+      assert oldest.collected_on == ~D[2026-10-01]
+      assert amounts(oldest.purchases) == ["2.50", "1.20"]
+      assert amounts(oldest.payments) == ["1.00"]
+      assert Decimal.equal?(oldest.closing_balance, Decimal.new("2.70"))
+
+      assert Decimal.equal?(open.closing_balance, Ledger.balance(staff))
+      assert [only] = Ledger.staff_history(other.sid)
+      assert amounts(only.purchases) == ["9.99"]
+    end
+
+    test "leaves out scans not yet posted and a staff member with no records has no history" do
+      staff = staff_fixture()
+
+      [page(1, [printed_row(1, staff.sid, boxes: [price_box(1, "2.50")])])]
+      |> scan_with()
+      |> Ledger.ingest_scan()
+
+      assert Ledger.staff_history(staff) == []
+    end
+  end
+
   describe "record_payment/2" do
     test "records a cash payment once and moves the balance" do
       staff = staff_fixture()
@@ -957,7 +1042,12 @@ defmodule Chathams.LedgerTest do
 
       assert Decimal.equal?(Ledger.balance(staff), Decimal.new("8.00"))
 
-      assert [first, log] = Audit.list_all(where: [action: "app.purchase_corrected"])
+      # Both entries can share a timestamp, so order by id, the insert order.
+      assert [first, log] =
+               [where: [action: "app.purchase_corrected"]]
+               |> Audit.list_all()
+               |> Enum.sort_by(& &1.id)
+
       assert first.params["purchase_id"] == purchase.id
       assert first.params["old_amount"] == "10.00"
       assert first.params["new_amount"] == "7.50"
@@ -1083,6 +1173,9 @@ defmodule Chathams.LedgerTest do
 
     %AuditLog{user_id: user.id, actor_email: email, user_agent: "test"}
   end
+
+  defp amounts(records),
+    do: Enum.map(records, &(&1.amount |> Decimal.round(2) |> Decimal.to_string(:normal)))
 
   ## Page read helpers
 

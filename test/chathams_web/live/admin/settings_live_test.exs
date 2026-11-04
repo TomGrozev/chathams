@@ -28,6 +28,7 @@ defmodule ChathamsWeb.Admin.SettingsLiveTest do
       assert has_element?(view, "#settings-form_reminder_text_firm")
       assert has_element?(view, "#settings-form_bank_details")
       assert has_element?(view, "#settings-form_email_sender")
+      assert has_element?(view, "#settings-form_not_staff_text")
       assert has_element?(view, "#settings-form_sheet_title")
       assert has_element?(view, "#settings-form_sheet_portal_address")
     end

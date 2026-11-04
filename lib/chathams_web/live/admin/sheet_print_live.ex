@@ -2,6 +2,7 @@ defmodule ChathamsWeb.Admin.SheetPrintLive do
   @moduledoc false
 
   use ChathamsWeb, :live_view
+  use Blank.Authorization, :sheet
 
   alias Chathams.Accounts
   alias Chathams.Settings

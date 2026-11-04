@@ -77,7 +77,8 @@ defmodule Chathams.Settings do
       sheet_footer_line_1: "Chathams staff shop",
       sheet_footer_line_2:
         "Keep each amount inside its box. Admins scan this sheet after each collection.",
-      sheet_portal_address: "chathams.example"
+      sheet_portal_address: "chathams.example",
+      not_staff_text: "You are not set up as staff. Ask an admin."
     }
   end
 

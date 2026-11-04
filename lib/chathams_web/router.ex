@@ -2,6 +2,7 @@ defmodule ChathamsWeb.Router do
   use ChathamsWeb, :router
 
   import Blank.Router
+  import Blank.Plugs.Auth, only: [fetch_current_user: 2, require_authenticated_user: 2]
 
   # The root layouts run an inline theme <script> before the bundle loads. A
   # per-request nonce would break it until the layout takes a nonce assign, so
@@ -28,13 +29,35 @@ defmodule ChathamsWeb.Router do
     plug :accepts, ["json"]
   end
 
-  scope "/", ChathamsWeb do
-    pipe_through :browser
-
-    get "/", PageController, :home
+  # ponytail: Blank has no router block yet for signed-in pages that are not
+  # admin pages (TomGrozev/blank#38 feature 2), so this composes Blank's public
+  # auth plugs and on_mount hooks. Swap for Blank's block when it lands.
+  pipeline :signed_in do
+    plug :fetch_current_user
+    plug :require_authenticated_user
   end
 
-  blank_admin "/admin" do
+  scope "/", ChathamsWeb do
+    pipe_through [:browser, :signed_in]
+
+    live_session :staff_portal,
+      on_mount: [{Blank.Plugs.Auth, :ensure_authenticated}, {ChathamsWeb.StaffAuth, :staff}] do
+      live "/", Portal.BalanceLive, :index
+      live "/history", Portal.HistoryLive, :index
+      live "/prices", Portal.PriceListLive, :index
+    end
+
+    live_session :not_staff,
+      on_mount: [{Blank.Plugs.Auth, :ensure_authenticated}, {ChathamsWeb.StaffAuth, :not_staff}] do
+      live "/not-staff", Portal.NotStaffLive, :index
+    end
+  end
+
+  # Blank's admin session runs these hooks before its own, so the gate signs
+  # the person in first. It keeps staff off every admin LiveView, Blank's own
+  # pages included.
+  blank_admin "/admin",
+    on_mount: [{Blank.Plugs.Auth, :ensure_authenticated}, {ChathamsWeb.StaffAuth, :admin}] do
     live "/directory", ChathamsWeb.Admin.DirectoryLive, :index
     admin_page("/staff", ChathamsWeb.Admin.StaffLive)
     admin_page("/settings/chathams", ChathamsWeb.Admin.SettingsLive)

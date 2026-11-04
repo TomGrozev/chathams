@@ -39,6 +39,7 @@ defmodule Chathams.Ledger do
     CashCount,
     CashPaidBoxRead,
     Collection,
+    CollectionHistory,
     DuplicateFlag,
     Flag,
     Payment,
@@ -618,6 +619,76 @@ defmodule Chathams.Ledger do
     |> Repo.all()
     |> Map.new()
   end
+
+  @doc """
+  Returns one staff member's history by collection, newest first.
+
+  Each entry holds that collection's purchases on posted scans, the payments
+  and adjustments dated after the previous collection up to its own date, and
+  the closing balance from `balance/2`. Records after the latest collection
+  come first, with `collected_on` nil. Collections with none of this staff
+  member's records are left out. Excluded pages never count, as in
+  `balances/1`.
+  """
+  @spec staff_history(Staff.t() | String.t()) :: [CollectionHistory.t()]
+  def staff_history(staff_or_sid) do
+    sid = sid_of(staff_or_sid)
+    dates = list_collections() |> Enum.map(& &1.collected_on) |> Enum.sort(Date)
+
+    purchases =
+      Repo.all(
+        from(pu in Purchase,
+          join: r in Row,
+          on: r.id == pu.row_id,
+          join: p in Page,
+          on: p.id == r.page_id,
+          join: s in Scan,
+          on: s.id == p.scan_id,
+          where: r.staff_sid == ^sid and is_nil(p.excluded_at),
+          where: s.status in ^@posted_statuses and pu.review_state in ^@posting_review_states,
+          where: not is_nil(pu.amount),
+          order_by: [s.collected_on, s.id, p.number, r.number, pu.number],
+          preload: [row: {r, page: {p, scan: s}}]
+        )
+      )
+
+    payments =
+      Repo.all(
+        from(pay in Payment,
+          left_join: r in Row,
+          on: r.id == pay.row_id,
+          left_join: p in Page,
+          on: p.id == r.page_id,
+          where: pay.staff_sid == ^sid and (is_nil(pay.row_id) or is_nil(p.excluded_at)),
+          order_by: [pay.received_on, pay.id]
+        )
+      )
+
+    adjustments =
+      Repo.all(from(a in Adjustment, where: a.staff_sid == ^sid, order_by: [a.entry_date, a.id]))
+
+    purchases = Enum.group_by(purchases, & &1.row.page.scan.collected_on)
+    payments = Enum.group_by(payments, &closing_collection(dates, &1.received_on))
+    adjustments = Enum.group_by(adjustments, &closing_collection(dates, &1.entry_date))
+
+    (dates ++ [nil])
+    |> Enum.reverse()
+    |> Enum.map(fn collected_on ->
+      %CollectionHistory{
+        collected_on: collected_on,
+        purchases: Map.get(purchases, collected_on, []),
+        payments: Map.get(payments, collected_on, []),
+        adjustments: Map.get(adjustments, collected_on, []),
+        closing_balance: Decimal.new("0.00")
+      }
+    end)
+    |> Enum.reject(&(&1.purchases == [] and &1.payments == [] and &1.adjustments == []))
+    |> Enum.map(&%{&1 | closing_balance: balance(sid, &1.collected_on)})
+  end
+
+  # The first collection on or after `date` closes it; nil when none has yet.
+  defp closing_collection(dates, date),
+    do: Enum.find(dates, &(Date.compare(&1, date) != :lt))
 
   @doc """
   Records a payment an admin received by hand.

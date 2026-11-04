@@ -136,6 +136,23 @@ defmodule Chathams.AccountsTest do
     end
   end
 
+  describe "get_staff_by_identity/1" do
+    test "a signed-in identity that matches a sid, trimmed and in capitals, is that staff member" do
+      staff = staff_fixture(%{sid: "ABC1234"})
+
+      assert Accounts.get_staff_by_identity(" abc1234 ") == staff
+      assert Accounts.get_staff_by_identity("ABC1234") == staff
+    end
+
+    test "an identity that matches no sid, or no identity at all, is not staff" do
+      staff_fixture(%{sid: "ABC1234"})
+
+      assert Accounts.get_staff_by_identity("XYZ9999") == nil
+      assert Accounts.get_staff_by_identity("  ") == nil
+      assert Accounts.get_staff_by_identity(nil) == nil
+    end
+  end
+
   describe "deactivation" do
     test "deactivate_staff/1 sets deactivated_at and keeps the staff member" do
       staff = staff_fixture()

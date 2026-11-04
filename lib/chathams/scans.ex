@@ -246,6 +246,19 @@ defmodule Chathams.Scans do
   @spec page_image_key(Scan.t(), pos_integer()) :: String.t()
   def page_image_key(%Scan{id: id}, number), do: "scans/#{id}/pages/#{number}.png"
 
+  @doc """
+  Reads the stored image of one price box: that box only, never the page
+  around it, so it shows no one else's row.
+
+  Returns `{:error, :not_found}` when the box had no crop or the scan's files
+  have expired.
+  """
+  @spec price_box_crop(Scan.t(), pos_integer(), pos_integer(), pos_integer()) ::
+          {:ok, binary()} | {:error, term()}
+  def price_box_crop(%Scan{} = scan, page_number, row_number, box_number) do
+    Storage.get(box_key(scan, page_number, row_number, :price_box, box_number))
+  end
+
   @doc false
   @spec record_reading(Scan.t(), [PageRead.t()]) :: :ok
   def record_reading(%Scan{} = scan, pages) do
@@ -466,9 +479,11 @@ defmodule Chathams.Scans do
     }
   end
 
-  defp box_key(scan, page_number, row_number, %BoxRead{} = box) do
-    "scans/#{scan.id}/pages/#{page_number}/boxes/#{row_number}_#{box.kind}_#{box.number}.png"
-  end
+  defp box_key(scan, page_number, row_number, %BoxRead{} = box),
+    do: box_key(scan, page_number, row_number, box.kind, box.number)
+
+  defp box_key(scan, page_number, row_number, kind, number),
+    do: "scans/#{scan.id}/pages/#{page_number}/boxes/#{row_number}_#{kind}_#{number}.png"
 
   defp cell_key(scan, page_number, row_number, position) do
     "scans/#{scan.id}/pages/#{page_number}/cells/#{row_number}_#{position}.png"

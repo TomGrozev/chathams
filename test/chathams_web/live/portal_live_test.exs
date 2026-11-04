@@ -1,0 +1,246 @@
+defmodule ChathamsWeb.PortalLiveTest do
+  # Not async: the Directory test adapter is a named process and the LiveView
+  # shares the test's DB sandbox connection.
+  use ChathamsWeb.ConnCase, async: false
+
+  import Phoenix.LiveViewTest
+  import Chathams.AccountsFixtures
+  import Chathams.LedgerFixtures
+  import Chathams.ProductsFixtures
+
+  alias Chathams.Ledger
+  alias Chathams.Products
+  alias Chathams.Settings
+
+  setup do
+    start_supervised!(Chathams.Directory.InMemory)
+    :ok
+  end
+
+  describe "signing in" do
+    test "a person who is not signed in is sent to the sign-in page", %{conn: conn} do
+      assert {:error, {:redirect, %{to: "/admin/log_in"}}} = live(conn, ~p"/")
+    end
+
+    test "a signed-in person whose identity matches no sid sees the not-staff page", %{
+      conn: conn
+    } do
+      staff_fixture(%{sid: "ABC1234"})
+      conn = log_in(conn, identity: "XYZ9999")
+
+      assert {:error, {:redirect, %{to: "/not-staff"}}} = live(conn, ~p"/")
+
+      {:ok, view, _html} = live(conn, ~p"/not-staff")
+      assert has_element?(view, "#not-staff", "You are not set up as staff. Ask an admin.")
+    end
+
+    test "the not-staff page says the not-staff text setting", %{conn: conn} do
+      Settings.ensure_exists!()
+      |> Ecto.Changeset.change(not_staff_text: "Ask Mere in payroll.")
+      |> Chathams.Repo.update!()
+
+      conn = log_in(conn, identity: "nobody")
+      {:ok, view, _html} = live(conn, ~p"/not-staff")
+
+      assert has_element?(view, "#not-staff h1", "Ask Mere in payroll.")
+      refute has_element?(view, "#not-staff", "You are not set up as staff")
+      assert has_element?(view, "#not-staff", "You are signed in as")
+    end
+
+    test "an admin with a local password and no identity is not staff", %{conn: conn} do
+      conn = log_in(conn, identity: nil, roles: [:system_admin])
+
+      assert {:error, {:redirect, %{to: "/not-staff"}}} = live(conn, ~p"/history")
+    end
+
+    test "staff on the not-staff page go to their balance", %{conn: conn} do
+      staff = staff_fixture()
+      conn = log_in(conn, identity: staff.sid)
+
+      assert {:error, {:redirect, %{to: "/"}}} = live(conn, ~p"/not-staff")
+    end
+  end
+
+  describe "balance" do
+    test "leads with the balance under a plain label and sums the latest collection", %{
+      conn: conn
+    } do
+      staff = staff_fixture(%{first_name: "Ada"})
+      posted_scan(staff, "12.40", %{collected_on: ~D[2026-11-01]})
+
+      {:ok, view, html} = live(log_in(conn, identity: String.downcase(staff.sid)), ~p"/")
+
+      assert has_element?(view, "#balance-label", "Your balance")
+      assert has_element?(view, "#balance", "$12.40")
+      refute html =~ ~r/\bowe\b/i
+      assert has_element?(view, "#latest-collection", "1 purchase")
+      assert has_element?(view, "#latest-collection [data-role=bought]", "$12.40")
+      refute has_element?(view, "#latest-collection [data-role=paid]")
+      assert has_element?(view, "#latest-collection [data-role=closing]", "$12.40")
+    end
+
+    test "shows a credit as a credit, not a negative amount", %{conn: conn} do
+      staff = staff_fixture()
+
+      {:ok, _payment} =
+        Ledger.record_payment(%{
+          staff_sid: staff.sid,
+          amount: "2.00",
+          method: "bank_transfer",
+          received_on: ~D[2026-11-02]
+        })
+
+      {:ok, view, html} = live(log_in(conn, identity: staff.sid), ~p"/")
+
+      assert has_element?(view, "#balance-label", "Your credit")
+      assert has_element?(view, "#balance", "$2.00")
+      refute html =~ "-$2.00"
+    end
+  end
+
+  describe "history" do
+    test "shows each collection's purchases with their box crops, payments and closing balance",
+         %{conn: conn} do
+      staff = staff_fixture()
+      {_scan, purchase, cash} = posted_scan_with_cash(staff, "10.00", "4.00")
+
+      {:ok, view, html} = live(log_in(conn, identity: staff.sid), ~p"/history")
+
+      assert has_element?(view, "#collection-2026-11-01")
+      assert has_element?(view, "#purchase-#{purchase.id}", "$10.00")
+      assert has_element?(view, "#payment-#{cash.id}", "$4.00")
+      assert has_element?(view, "#collection-2026-11-01 [data-role=bought]", "$10.00")
+      assert has_element?(view, "#collection-2026-11-01 [data-role=paid]", "$4.00")
+      assert has_element?(view, "#collection-2026-11-01 [data-role=closing]", "$6.00")
+
+      # The box crop only: <<1, 2, 3>>. Never the page image <<137, 80, 78, 71, 1>>.
+      assert has_element?(
+               view,
+               "#purchase-#{purchase.id} img[src='data:image/png;base64,AQID']"
+             )
+
+      refute html =~ Base.encode64(<<137, 80, 78, 71, 1>>)
+    end
+
+    test "never shows another staff member's records", %{conn: conn} do
+      staff = staff_fixture()
+      other = staff_fixture()
+      {_scan, own} = posted_scan(staff, "3.00")
+      {_scan, theirs} = posted_scan(other, "9.99", %{original_file_name: "other.pdf"})
+
+      conn = log_in(conn, identity: staff.sid)
+      {:ok, view, html} = live(conn, ~p"/history")
+
+      assert has_element?(view, "#purchase-#{own.id}")
+      refute has_element?(view, "#purchase-#{theirs.id}")
+      refute html =~ "9.99"
+
+      {:ok, view, _html} = live(conn, ~p"/history?sid=#{other.sid}")
+      refute has_element?(view, "#purchase-#{theirs.id}")
+    end
+
+    test "says so when there is no history yet", %{conn: conn} do
+      staff = staff_fixture()
+
+      {:ok, view, _html} = live(log_in(conn, identity: staff.sid), ~p"/history")
+
+      assert has_element?(view, "#no-history")
+    end
+  end
+
+  describe "price list" do
+    test "lists available products by category", %{conn: conn} do
+      staff = staff_fixture()
+      tea = product_fixture(%{name: "Tea", price: "1.50", category: "Drinks"})
+      gone = product_fixture(%{name: "Old biscuit", price: "0.80", available: false})
+
+      {:ok, view, _html} = live(log_in(conn, identity: staff.sid), ~p"/prices")
+
+      assert has_element?(view, "#product-#{tea.id}", "Tea")
+      assert has_element?(view, "#product-#{tea.id}", "$1.50")
+      assert has_element?(view, "#price-list", "Drinks")
+      refute has_element?(view, "#product-#{gone.id}")
+    end
+
+    test "shows a product's photo, and a tile for a product without one", %{conn: conn} do
+      staff = staff_fixture()
+      tea = product_fixture(%{name: "Tea", price: "1.50", category: "Drinks"})
+      chips = product_fixture(%{name: "Chips", price: "2.00", category: "Snacks"})
+      {:ok, png} = Image.new!(8, 6, color: :red) |> Image.write(:memory, suffix: ".png")
+      {:ok, _tea} = Products.put_image(tea, png)
+
+      {:ok, view, _html} = live(log_in(conn, identity: staff.sid), ~p"/prices")
+
+      assert has_element?(view, "#product-#{tea.id} img[src^='data:image/jpeg;base64,']")
+      refute has_element?(view, "#product-#{chips.id} img")
+      assert has_element?(view, "#product-#{chips.id} .pt-product-photo.is-empty")
+      assert has_element?(view, "#product-#{chips.id}", "Snacks")
+    end
+
+    test "a product photo must be an image" do
+      product = product_fixture()
+
+      assert {:error, :not_an_image} = Products.put_image(product, "not a photo")
+      assert {:error, :no_image} = Products.image(product)
+    end
+  end
+
+  describe "admin pages" do
+    test "staff cannot open admin pages and go to their portal instead", %{conn: conn} do
+      staff = staff_fixture()
+      conn = log_in(conn, identity: staff.sid)
+
+      for path <- [
+            "/admin",
+            "/admin/scans",
+            "/admin/staff",
+            "/admin/poster",
+            "/admin/sheets/print"
+          ] do
+        assert {:error, {:redirect, %{to: "/"}}} = live(conn, path)
+      end
+    end
+
+    test "an admin who buys uses the same sign-in for the portal and admin pages", %{
+      conn: conn
+    } do
+      staff = staff_fixture()
+      posted_scan(staff, "5.00")
+      conn = log_in(conn, identity: staff.sid, roles: [:system_admin])
+
+      {:ok, view, _html} = live(conn, ~p"/")
+      assert has_element?(view, "#balance", "$5.00")
+
+      assert {:ok, _view, _html} = live(conn, "/admin/scans")
+    end
+  end
+
+  # Signs in the way the AD FS callback leaves a person: a Blank user with the
+  # AD FS provider and the sid claim as `external_uid`. `identity: nil` is a
+  # local password user.
+  defp log_in(conn, opts) do
+    n = System.unique_integer([:positive])
+    roles = Keyword.get(opts, :roles, [:member])
+
+    {:ok, user} =
+      case Keyword.fetch!(opts, :identity) do
+        nil ->
+          Blank.Accounts.register_user(%{
+            email: "local-#{n}@example.com",
+            password: "Str0ng!Passw0rd"
+          })
+
+        identity ->
+          Blank.Accounts.create_ueberauth_user(%{
+            email: "person-#{n}@example.com",
+            name: "Person #{n}",
+            provider: "adfs",
+            external_uid: identity
+          })
+      end
+
+    {:ok, user} = user |> Ecto.Changeset.change(roles: roles) |> Chathams.Repo.update()
+    token = Blank.Accounts.generate_user_session_token(user)
+    Plug.Test.init_test_session(conn, %{"user_token" => token})
+  end
+end

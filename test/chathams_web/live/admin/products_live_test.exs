@@ -86,6 +86,32 @@ defmodule ChathamsWeb.Admin.ProductsLiveTest do
       assert [_log] = Audit.list_all(where: [action: "product.update"])
       assert Audit.list_all(where: [action: "app.product_price_changed"]) == []
     end
+
+    test "uploads a photo with the product, shows it, and removes it", %{conn: conn} do
+      product = product_fixture()
+      {:ok, png} = Image.new!(8, 6, color: :blue) |> Image.write(:memory, suffix: ".png")
+
+      {:ok, view, _html} = live(conn, "/admin/products/#{product.id}/edit")
+
+      photo =
+        file_input(view, "#product-form", :image, [
+          %{name: "tea.png", content: png, type: "image/png"}
+        ])
+
+      render_upload(photo, "tea.png")
+      view |> form("#product-form") |> render_submit()
+
+      assert %{image_key: "products/" <> _} = Products.get_product!(product.id)
+      assert [_log] = Audit.list_all(where: [action: "app.product_image_changed"])
+
+      {:ok, view, _html} = live(conn, "/admin/products/#{product.id}/edit")
+      assert has_element?(view, "#product-photo-current[src^='data:image/jpeg;base64,']")
+
+      view |> element("#remove-product-photo") |> render_click()
+
+      assert %{image_key: nil} = Products.get_product!(product.id)
+      refute has_element?(view, "#product-photo-current")
+    end
   end
 
   defp log_in_admin(conn) do

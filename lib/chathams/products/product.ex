@@ -22,6 +22,7 @@ defmodule Chathams.Products.Product do
           price: Decimal.t() | nil,
           category: String.t() | nil,
           available: boolean(),
+          image_key: String.t() | nil,
           inserted_at: DateTime.t() | nil,
           updated_at: DateTime.t() | nil
         }
@@ -31,6 +32,9 @@ defmodule Chathams.Products.Product do
     field :price, :decimal
     field :category, :string
     field :available, :boolean, default: true
+    # Set only through `Chathams.Products.put_image/3`, never cast from a form:
+    # a key from a form could point at any stored file, such as a scan page.
+    field :image_key, :string
 
     timestamps(type: :utc_datetime)
   end

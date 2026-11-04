@@ -38,7 +38,8 @@ defmodule Chathams.Settings.Setting do
       sheet_blank_row_instruction: [label: "Blank row sid instruction"],
       sheet_footer_line_1: [label: "Footer line 1"],
       sheet_footer_line_2: [label: "Footer line 2"],
-      sheet_portal_address: [label: "Staff portal address"]
+      sheet_portal_address: [label: "Staff portal address"],
+      not_staff_text: [label: "Portal text for a person not set up as staff"]
     ],
     identity_field: nil,
     order_field: nil
@@ -77,6 +78,8 @@ defmodule Chathams.Settings.Setting do
     field :sheet_footer_line_2, :string
     field :sheet_portal_address, :string
 
+    field :not_staff_text, :string
+
     timestamps(type: :utc_datetime)
   end
 
@@ -109,7 +112,8 @@ defmodule Chathams.Settings.Setting do
     :sheet_blank_row_instruction,
     :sheet_footer_line_1,
     :sheet_footer_line_2,
-    :sheet_portal_address
+    :sheet_portal_address,
+    :not_staff_text
   ]
 
   @doc false
@@ -156,5 +160,6 @@ defmodule Chathams.Settings.Setting do
     |> validate_length(:sheet_footer_line_1, max: 60)
     |> validate_length(:sheet_footer_line_2, max: 100)
     |> validate_length(:sheet_portal_address, max: 120)
+    |> validate_length(:not_staff_text, max: 200)
   end
 end

@@ -6,6 +6,7 @@ defmodule ChathamsWeb.Admin.PosterLive do
   """
 
   use ChathamsWeb, :live_view
+  use Blank.Authorization, :product
 
   alias Chathams.Products
 

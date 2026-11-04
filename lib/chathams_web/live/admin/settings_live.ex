@@ -60,7 +60,8 @@ defmodule ChathamsWeb.Admin.SettingsLive do
       :sheet_blank_row_instruction,
       :sheet_footer_line_1,
       :sheet_footer_line_2,
-      :sheet_portal_address
+      :sheet_portal_address,
+      :not_staff_text
     ]
 
   defoverridable render: 1

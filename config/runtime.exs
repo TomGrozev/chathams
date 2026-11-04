@@ -100,27 +100,47 @@ if config_env() == :prod do
   # ## AD FS
   #
   # AD FS is optional as a group: leave ADFS_ISSUER unset to deploy with local
-  # password bootstrap only. When ADFS_ISSUER is set, ADFS_CLIENT_ID and
+  # password sign-in only. When ADFS_ISSUER is set, ADFS_CLIENT_ID and
   # ADFS_CLIENT_SECRET are required. ADFS_SCOPES defaults to
-  # "openid profile email". uid_field follows the Directory sid attribute so
-  # sign-in and the Directory cannot disagree. The sign-in ticket wires these
-  # values into the ueberauth_oidcc provider.
+  # "openid allatclaims" (issue #13), which puts the sid claim in the ID token.
+  # uid_field follows the Directory sid attribute, so Blank stores the sid as
+  # the user's external_uid and ChathamsWeb.StaffAuth matches it to a staff
+  # sid. The provider key :adfs is the provider ChathamsWeb.StaffAuth reads.
+  # AD FS advertises no PKCE methods, so the override turns S256 on.
+  # ponytail: issue #13 decides a form_post callback, but Blank's callback
+  # route takes GET only (TomGrozev/blank#38), so this uses the default query
+  # response. Add `authorization_params: %{response_mode: "form_post"}` and
+  # `callback_methods: ["POST"]` once Blank accepts a POST callback.
   case System.get_env("ADFS_ISSUER") do
-    nil ->
-      config :chathams, :adfs, issuer: nil
-
-    "" ->
-      config :chathams, :adfs, issuer: nil
+    blank when blank in [nil, ""] ->
+      :ok
 
     issuer ->
-      config :chathams, :adfs,
-        issuer: issuer,
-        client_id: required_env.("ADFS_CLIENT_ID"),
-        client_secret: required_env.("ADFS_CLIENT_SECRET"),
-        uid_field: sid_attribute,
-        scopes:
-          optional_env.("ADFS_SCOPES", "openid profile email")
-          |> String.split(~r/\s+/, trim: true)
+      config :ueberauth_oidcc, :issuers, [
+        %{
+          name: :adfs,
+          issuer: issuer,
+          provider_configuration_opts: %{
+            quirks: %{
+              document_overrides: %{"code_challenge_methods_supported" => ["S256"]}
+            }
+          }
+        }
+      ]
+
+      config :ueberauth, Ueberauth,
+        providers: [
+          adfs:
+            {Ueberauth.Strategy.Oidcc,
+             issuer: :adfs,
+             client_id: required_env.("ADFS_CLIENT_ID"),
+             client_secret: required_env.("ADFS_CLIENT_SECRET"),
+             uid_field: sid_attribute,
+             scopes:
+               optional_env.("ADFS_SCOPES", "openid allatclaims")
+               |> String.split(~r/\s+/, trim: true),
+             callback_path: "/admin/auth/adfs/callback"}
+        ]
   end
 
   # ## Mail

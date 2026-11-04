@@ -6,6 +6,10 @@ defmodule Chathams.Products do
   every create, price change and availability change writes an audit entry
   through `Blank.Context`, and a changed price also writes an
   `app.product_price_changed` entry with the old and new price.
+
+  A product can have one photo for the staff price list. The photo is stored
+  through `Chathams.Storage` as a JPEG under `products/<id>/`, and the product
+  keeps only its storage key.
   """
 
   import Ecto.Query, warn: false
@@ -15,6 +19,11 @@ defmodule Chathams.Products do
   alias Blank.Context, as: BlankContext
   alias Chathams.Products.Product
   alias Chathams.Repo
+  alias Chathams.Storage
+
+  # The longest edge of a stored photo, in pixels: sharp on a phone's price
+  # list card at 2x, small enough to inline in the page as a data URI.
+  @image_edge 720
 
   @doc """
   Returns the list of products, ordered by category, then name.
@@ -111,6 +120,85 @@ defmodule Chathams.Products do
   def delete_product(%Product{} = product, audit_context \\ AuditLog.system()) do
     BlankContext.delete(Repo, audit_context, product)
   end
+
+  @doc """
+  Stores a photo for a product, replacing any earlier one.
+
+  `upload` is the uploaded file's bytes in any format libvips reads. The photo
+  is turned upright, shrunk to fit #{@image_edge} pixels, flattened onto white
+  and stored as a JPEG without its metadata, such as a phone's location.
+  Bytes that are not an image return `{:error, :not_an_image}` and change
+  nothing. The change writes an `app.product_image_changed` audit entry.
+  """
+  @spec put_image(Product.t(), binary(), AuditLog.t()) ::
+          {:ok, Product.t()} | {:error, :not_an_image | term()}
+  def put_image(%Product{} = product, upload, audit_context \\ AuditLog.system())
+      when is_binary(upload) do
+    key = image_key(product)
+
+    with {:ok, jpeg} <- to_jpeg(upload),
+         :ok <- Storage.put(key, jpeg),
+         {:ok, updated} <- set_image_key(product, key, audit_context) do
+      delete_image_file(product.image_key)
+      {:ok, updated}
+    end
+  end
+
+  @doc """
+  Removes a product's photo, so the price list shows its plain tile.
+  """
+  @spec remove_image(Product.t(), AuditLog.t()) :: {:ok, Product.t()} | {:error, term()}
+  def remove_image(product, audit_context \\ AuditLog.system())
+
+  def remove_image(%Product{image_key: nil} = product, _audit_context), do: {:ok, product}
+
+  def remove_image(%Product{image_key: key} = product, audit_context) do
+    with {:ok, updated} <- set_image_key(product, nil, audit_context) do
+      delete_image_file(key)
+      {:ok, updated}
+    end
+  end
+
+  @doc """
+  Reads a product's stored photo as JPEG bytes.
+
+  A product without a photo returns `{:error, :no_image}`.
+  """
+  @spec image(Product.t()) :: {:ok, binary()} | {:error, :no_image | :not_found | term()}
+  def image(%Product{image_key: nil}), do: {:error, :no_image}
+  def image(%Product{image_key: key}), do: Storage.get(key)
+
+  # A fresh random name per photo, so a replaced photo never shares a key
+  # with the one it replaces and deleting the old file cannot hit the new one.
+  defp image_key(%Product{id: id}) do
+    "products/#{id}/#{Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)}.jpg"
+  end
+
+  defp to_jpeg(upload) do
+    with {:ok, image} <- Image.from_binary(upload),
+         {:ok, {upright, _flags}} <- Image.autorotate(image),
+         {:ok, small} <- Image.thumbnail(upright, @image_edge, resize: :down),
+         {:ok, flat} <- Image.flatten(small, background_color: :white) do
+      Image.write(flat, :memory, suffix: ".jpg", quality: 82, strip_metadata: true)
+    else
+      {:error, _reason} -> {:error, :not_an_image}
+    end
+  end
+
+  defp set_image_key(product, key, audit_context) do
+    with {:ok, updated} <- product |> Ecto.Changeset.change(image_key: key) |> Repo.update() do
+      Audit.log!(audit_context, "app.product_image_changed", %{
+        product_id: product.id,
+        has_image: not is_nil(key)
+      })
+
+      {:ok, updated}
+    end
+  end
+
+  # A leftover file is harmless, so a failed delete does not undo the change.
+  defp delete_image_file(nil), do: :ok
+  defp delete_image_file(key), do: Storage.delete(key)
 
   @doc """
   Returns an `%Ecto.Changeset{}` for tracking product changes.

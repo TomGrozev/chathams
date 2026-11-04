@@ -72,6 +72,7 @@ defmodule Chathams.MixProject do
       {:oban, "~> 2.24"},
       {:aws_signature, "~> 0.4.3"},
       {:blank, path: "../blank"},
+      {:ueberauth_oidcc, "~> 0.4.2"},
       {:eqrcode, "~> 0.2"},
       {:image, "~> 0.62"},
       {:evision, "~> 0.2"},

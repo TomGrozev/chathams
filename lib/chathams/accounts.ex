@@ -51,6 +51,25 @@ defmodule Chathams.Accounts do
   def get_staff!(_), do: raise(ArgumentError, message: "invalid sid supplied.")
 
   @doc """
+  Finds the staff member a signed-in person is, by the identity Blank holds
+  for them.
+
+  A person is staff when their identity, trimmed and in capitals, equals a
+  staff `sid`. No identity, or one that matches no sid, returns nil: that
+  person is signed in but not set up as staff. A deactivated staff member is
+  still staff here, so they can see the history and balance they keep.
+  """
+  @spec get_staff_by_identity(String.t() | nil) :: Staff.t() | nil
+  def get_staff_by_identity(identity) when is_binary(identity) do
+    case Staff.normalize_sid(identity) do
+      "" -> nil
+      sid -> Repo.get(Staff, sid)
+    end
+  end
+
+  def get_staff_by_identity(nil), do: nil
+
+  @doc """
   Creates a staff member.
 
   ## Examples

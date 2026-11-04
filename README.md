@@ -47,7 +47,11 @@ The full contract lives in `config/runtime.exs`; the non-obvious parts are:
 - `DIRECTORY_SID_ATTRIBUTE` (default `sAMAccountName`) is read once and used
   for both the Directory search and sign-in.
 - AD FS is optional as a group: leave `ADFS_ISSUER` unset for local password
-  bootstrap, or set it with `ADFS_CLIENT_ID` and `ADFS_CLIENT_SECRET`.
+  sign-in only, or set it with `ADFS_CLIENT_ID` and `ADFS_CLIENT_SECRET`.
+  `ADFS_SCOPES` defaults to `openid allatclaims`. The AD FS client's redirect
+  URI is `https://PHX_HOST/admin/auth/adfs/callback`. A person whose sid claim
+  matches a staff sid sees the staff portal at `/`; anyone else signed in sees
+  that they are not set up as staff.
 - `MAIL_ADAPTER` defaults to `smtp`, which needs `SMTP_RELAY`. `local` keeps
   mail in memory for a staging host.
 - `STORAGE_BACKEND` defaults to `local`, which writes scans under
