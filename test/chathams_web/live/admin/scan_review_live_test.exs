@@ -1,0 +1,265 @@
+defmodule ChathamsWeb.Admin.ScanReviewLiveTest do
+  # Not async: the shared DB sandbox lets the LiveView process read and write
+  # through the same connection as the test.
+  use ChathamsWeb.ConnCase, async: false
+
+  import Phoenix.LiveViewTest
+  import Chathams.AccountsFixtures
+  import Chathams.ScansFixtures
+
+  alias Chathams.Ledger
+  alias Chathams.Scan.{BoxRead, PageRead, RowRead}
+  alias Chathams.Scans
+
+  setup %{conn: conn} do
+    start_supervised!(Chathams.Directory.InMemory)
+    {:ok, conn, user} = log_in_admin(conn)
+    staff = staff_fixture()
+
+    scan =
+      ingested([
+        page(1, [
+          row(1, staff.sid, [
+            box(:price_box, 1, "1.20", score: 0.5, cuts: [4]),
+            box(:price_box, 2, "4.30", score: 0.6),
+            box(:cash_paid_box, 1, "5.00")
+          ])
+        ])
+      ])
+
+    [%{rows: [%{boxes: [b1, b2, _cash]}]}] = Ledger.list_review_pages(scan)
+    {:ok, conn: conn, user: user, staff: staff, scan: scan, b1: b1, b2: b2}
+  end
+
+  test "opens on the first flag and confirms with Enter, then moves on", ctx do
+    {:ok, view, _html} = live(ctx.conn, "/admin/scans/#{ctx.scan.id}/review")
+
+    assert has_element?(view, "#box-p-#{ctx.b1.id}[aria-pressed=true]")
+    assert has_element?(view, "#commit", "Confirm 1.20")
+    assert has_element?(view, "#box-characters", "0.50")
+    assert has_element?(view, "#flags-left", "2 flags left")
+
+    view |> form("#amount-form", %{amount: "1.20"}) |> render_submit()
+
+    assert has_element?(view, "#box-p-#{ctx.b2.id}[aria-pressed=true]")
+    assert has_element?(view, "#flags-left", "1 flag left")
+  end
+
+  test "a changed amount saves, and a bad one shows the hint", ctx do
+    {:ok, view, _html} = live(ctx.conn, "/admin/scans/#{ctx.scan.id}/review")
+    view |> element("#box-p-#{ctx.b2.id}") |> render_click()
+
+    view |> form("#amount-form", %{amount: "4.80"}) |> render_change()
+    assert has_element?(view, "#commit", "Save 4.80")
+
+    view |> form("#amount-form", %{amount: "abc"}) |> render_submit()
+    assert has_element?(view, "#amount-error", "Type an amount like 4.80.")
+
+    view |> form("#amount-form", %{amount: "4.80"}) |> render_submit()
+    assert has_element?(view, "#box-p-#{ctx.b2.id}", "4.80")
+  end
+
+  test "arrow keys move to the next box and an empty box can be filled", ctx do
+    {:ok, view, _html} = live(ctx.conn, "/admin/scans/#{ctx.scan.id}/review")
+
+    view |> element("#box-p-#{ctx.b2.id}") |> render_keydown(%{"key" => "ArrowRight"})
+    assert has_element?(view, "#card-title", "price box 3")
+
+    view |> form("#amount-form", %{amount: "2.00"}) |> render_submit()
+    assert Decimal.equal?(Ledger.will_post(ctx.scan).purchase_total, "7.50")
+  end
+
+  test "mark unreadable keeps a flag, and Post is off with a checklist", ctx do
+    {:ok, view, _html} = live(ctx.conn, "/admin/scans/#{ctx.scan.id}/review")
+
+    view |> element("#mark-unreadable") |> render_click()
+    assert has_element?(view, "#post-scan[disabled]")
+    assert has_element?(view, "#check-unreadable", "1 box marked unreadable")
+    assert has_element?(view, "#flags-left", "2 flags left")
+
+    view |> element("#will-post-toggle") |> render_click()
+    refute has_element?(view, "#will-post-detail")
+    assert has_element?(view, "#will-post-line", "purchase")
+  end
+
+  test "posting asks for confirmation and leaves the scan read only", ctx do
+    {:ok, view, _html} = live(ctx.conn, "/admin/scans/#{ctx.scan.id}/review")
+
+    view |> element("#mark-empty") |> render_click()
+    view |> form("#amount-form", %{amount: "4.30"}) |> render_submit()
+    refute has_element?(view, "#post-scan[disabled]")
+
+    view |> element("#post-scan") |> render_click()
+    assert has_element?(view, "#post-dialog", "This posts: 1 purchase, $4.30")
+
+    view |> element("#post-confirm") |> render_click()
+    assert has_element?(view, "#posted-banner", ctx.user.email)
+    refute has_element?(view, "#amount-form")
+    assert Scans.get_scan!(ctx.scan.id).status == "posted"
+  end
+
+  test "page cards name the sheet a page was read from", ctx do
+    {:ok, view, _html} = live(ctx.conn, "/admin/scans/#{ctx.scan.id}/review")
+
+    assert has_element?(view, "#page-name-1", "Staff sheet")
+    assert has_element?(view, "#page-chip-1", "2 to check")
+  end
+
+  test "an excluded page stays shown and can be included again", ctx do
+    {:ok, view, _html} = live(ctx.conn, "/admin/scans/#{ctx.scan.id}/review")
+
+    view |> element("#exclude-page") |> render_click()
+    view |> form("#exclude-form", %{exclusion: %{reason: "other", note: ""}}) |> render_submit()
+    assert has_element?(view, "#exclude-dialog")
+
+    view |> form("#exclude-form", %{exclusion: %{reason: "blank_page"}}) |> render_submit()
+    assert has_element?(view, "#page-excluded-1", "Blank page")
+    assert has_element?(view, "#page-chip-1", "Excluded")
+
+    view |> element("#include-page") |> render_click()
+    refute has_element?(view, "#page-excluded-1")
+  end
+
+  test "opens a read scan whose reading was never ingested and shows its flags", %{
+    conn: conn,
+    staff: staff
+  } do
+    scan = scan_fixture(%{original_file_name: "fresh.pdf"})
+
+    :ok =
+      Scans.record_reading(scan, [
+        page(1, [row(1, staff.sid, [box(:price_box, 1, "2.10", score: 0.5)])])
+      ])
+
+    {:ok, view, _html} = live(conn, "/admin/scans/#{scan.id}/review")
+
+    assert has_element?(view, "#flags-left", "1 flag left")
+    assert has_element?(view, "#box-characters", "0.50")
+    assert Decimal.equal?(Ledger.will_post(scan).purchase_total, "2.10")
+  end
+
+  test "a duplicate page names the scan it matches and the compare view decides it", %{
+    conn: conn,
+    staff: staff
+  } do
+    later = duplicate_of_earlier_scan(staff)
+
+    {:ok, view, _html} = live(conn, "/admin/scans/#{later.id}/review")
+
+    assert has_element?(view, "#duplicate-match", "page 1 of earlier.pdf")
+    assert has_element?(view, "#page-name-1", "Duplicate")
+
+    duplicate = later |> Ledger.list_flags() |> Enum.find_value(& &1.duplicate)
+
+    view |> element("#duplicate-compare-open-#{duplicate.id}") |> render_click()
+    assert has_element?(view, "#duplicate-compare-overlay-#{duplicate.id}")
+
+    # One Escape press reaches both window listeners: the compare view closes
+    # and the parent leaves a duplicate flag selected, so the admin keeps
+    # their place in the queue.
+    view
+    |> element("#duplicate-compare-overlay-#{duplicate.id}")
+    |> render_keydown(%{"key" => "Escape"})
+
+    view |> element("#review") |> render_keydown(%{"key" => "Escape"})
+    refute has_element?(view, "#duplicate-compare-overlay-#{duplicate.id}")
+    assert has_element?(view, "#duplicate-match")
+
+    view |> element("#duplicate-compare-open-#{duplicate.id}") |> render_click()
+    view |> element("#duplicate-compare-exclude-#{duplicate.id}") |> render_click()
+
+    refute has_element?(view, "#duplicate-compare-open-#{duplicate.id}")
+    assert Ledger.list_flags(later) == []
+    assert has_element?(view, "#page-chip-1", "Excluded")
+  end
+
+  test "the Compare pages link opens the compare view for the duplicate", %{
+    conn: conn,
+    staff: staff
+  } do
+    later = duplicate_of_earlier_scan(staff)
+
+    # Mount ingests the scan, which is what raises the duplicate flag.
+    {:ok, view, _html} = live(conn, "/admin/scans/#{later.id}/review")
+    duplicate = later |> Ledger.list_flags() |> Enum.find_value(& &1.duplicate)
+
+    view |> element("#compare-pages") |> render_click()
+    assert has_element?(view, "#duplicate-compare-overlay-#{duplicate.id}")
+  end
+
+  defp duplicate_of_earlier_scan(staff) do
+    boxes = fn ->
+      [
+        box(:price_box, 1, "1.00"),
+        box(:price_box, 2, "2.00"),
+        box(:price_box, 3, "3.00")
+      ]
+    end
+
+    earlier = scan_fixture(%{original_file_name: "earlier.pdf"})
+    :ok = Scans.record_reading(earlier, [page(1, [row(1, staff.sid, boxes.())])])
+    {:ok, _earlier} = Ledger.ingest_scan(Scans.get_scan_with_pages!(earlier.id))
+
+    later = scan_fixture(%{original_file_name: "later.pdf"})
+    :ok = Scans.record_reading(later, [page(1, [row(1, staff.sid, boxes.())])])
+    later
+  end
+
+  defp ingested(reads) do
+    scan = scan_fixture()
+    :ok = Scans.record_reading(scan, reads)
+    {:ok, scan} = Ledger.ingest_scan(Scans.get_scan_with_pages!(scan.id))
+    scan
+  end
+
+  defp page(number, rows) do
+    %PageRead{
+      number: number,
+      status: :ok,
+      image: <<137, 80, 78, 71, number>>,
+      width_px: 2480,
+      height_px: 3508,
+      dpi: 300,
+      template: Chathams.Sheet.Template,
+      template_version: 1,
+      markers: [],
+      rows: rows
+    }
+  end
+
+  defp row(number, sid, boxes) do
+    %RowRead{
+      number: number,
+      kind: :printed,
+      sid: sid,
+      sid_source: :qr_code,
+      cells: [],
+      boxes: boxes
+    }
+  end
+
+  defp box(kind, number, amount, opts \\ []) do
+    score = Keyword.get(opts, :score, 0.99)
+
+    %BoxRead{
+      kind: kind,
+      number: number,
+      amount: Decimal.new(amount),
+      characters: [%{char: "1", score: score, x_px: 0}],
+      score: score,
+      cuts: Keyword.get(opts, :cuts, []),
+      crop: <<1, 2, 3>>
+    }
+  end
+
+  defp log_in_admin(conn) do
+    email = "admin-#{System.unique_integer([:positive])}@example.com"
+    {:ok, user} = Blank.Accounts.register_user(%{email: email, password: "Str0ng!Passw0rd"})
+
+    {:ok, user} =
+      user |> Ecto.Changeset.change(roles: [:system_admin]) |> Chathams.Repo.update()
+
+    token = Blank.Accounts.generate_user_session_token(user)
+    {:ok, Plug.Test.init_test_session(conn, %{"user_token" => token}), user}
+  end
+end

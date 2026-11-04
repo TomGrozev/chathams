@@ -54,11 +54,29 @@ defmodule Chathams.Scans do
   def get_scan!(id) when is_integer(id), do: Repo.get!(Scan, id)
 
   @doc """
+  Gets one page with its scan, so a review card can name the page and the file
+  it comes from.
+  """
+  @spec get_page_with_scan!(integer()) :: Page.t()
+  def get_page_with_scan!(id) when is_integer(id) do
+    Repo.get!(Page, id) |> Repo.preload(:scan)
+  end
+
+  @doc """
   Gets one scan with its pages in page order.
   """
   @spec get_scan_with_pages!(integer()) :: Scan.t()
   def get_scan_with_pages!(id) when is_integer(id) do
     Repo.get!(Scan, id) |> Repo.preload(pages: from(p in Page, order_by: p.number))
+  end
+
+  @doc """
+  Gets one scan with the admins who uploaded and posted it, for the review
+  screen.
+  """
+  @spec get_scan_for_review!(integer()) :: Scan.t()
+  def get_scan_for_review!(id) when is_integer(id) do
+    Repo.get!(Scan, id) |> Repo.preload([:uploaded_by, :posted_by])
   end
 
   @doc """

@@ -172,6 +172,49 @@ defmodule Chathams.Ledger do
   end
 
   @doc """
+  Ingests a scan's reads into ledger records unless it already has them.
+
+  The review screen calls this when it mounts, so a scan whose reading was
+  stored but never turned into rows still shows its flags. A second call finds
+  the rows and does nothing, so it is safe to call on every mount.
+  """
+  @spec ensure_ingested(Scan.t()) :: :ok | {:error, Ecto.Changeset.t()}
+  def ensure_ingested(%Scan{} = scan) do
+    result =
+      Repo.transaction(fn ->
+        # Lock the scan so two review screens opening at once cannot both see
+        # no rows and ingest the same reading twice.
+        scan = Repo.get!(Scan, scan.id, lock: "FOR UPDATE")
+
+        ingested? =
+          Repo.exists?(
+            from r in Row,
+              join: p in Page,
+              on: p.id == r.page_id,
+              where: p.scan_id == ^scan.id
+          )
+
+        case ingested? do
+          true ->
+            :ok
+
+          false ->
+            # A caller's scan may carry an empty pages preload from before the
+            # reading landed; ingest_scan/1 reloads the pages itself.
+            case ingest_scan(scan) do
+              {:ok, _scan} -> :ok
+              {:error, changeset} -> Repo.rollback(changeset)
+            end
+        end
+      end)
+
+    case result do
+      {:ok, :ok} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc """
   Returns the flags that still need a decision, worst first.
 
   The order is page flags, then low-score amounts, then cut-split boxes, then
@@ -906,6 +949,224 @@ defmodule Chathams.Ledger do
       )
 
     %Period{from: previous, through: collected_on}
+  end
+
+  ## Review reads
+
+  @typedoc """
+  One page of a scan as the review screen draws it: the page, and each row
+  with its staff member and its boxes, price boxes first, in box order.
+  """
+  @type review_page :: %{page: Page.t(), rows: [%{row: Row.t(), boxes: [box()]}]}
+
+  @typedoc """
+  What Post will change, or did change once the scan is posted. Excluded pages
+  are listed and count nothing.
+  """
+  @type will_post :: %{
+          purchases: non_neg_integer(),
+          purchase_total: Decimal.t(),
+          cash_payments: non_neg_integer(),
+          cash_total: Decimal.t(),
+          staff: non_neg_integer(),
+          excluded_pages: [Page.t()]
+        }
+
+  @typedoc "A possible owner of a row: a staff member or a Directory entry."
+  @type owner :: %{
+          source: :staff | :directory,
+          sid: String.t(),
+          name: String.t(),
+          hits: non_neg_integer() | nil,
+          staff: Staff.t() | nil,
+          entry: Entry.t() | nil
+        }
+
+  @doc """
+  Returns every page of `scan` with its rows and boxes, in page and row order.
+
+  Excluded pages and rows with no boxes are included, so the review screen can
+  show them as such.
+  """
+  @spec list_review_pages(Scan.t()) :: [review_page()]
+  def list_review_pages(%Scan{} = scan) do
+    pages = Repo.all(from p in Page, where: p.scan_id == ^scan.id, order_by: p.number)
+    page_ids = Enum.map(pages, & &1.id)
+
+    rows =
+      Repo.all(from r in Row, where: r.page_id in ^page_ids, order_by: r.number, preload: :staff)
+
+    row_ids = Enum.map(rows, & &1.id)
+
+    boxes_by_row =
+      (Enum.sort_by(boxes_for(Purchase, row_ids), & &1.number) ++
+         Enum.sort_by(boxes_for(CashPaidBoxRead, row_ids), & &1.number))
+      |> Enum.group_by(& &1.row_id)
+
+    rows_by_page = Enum.group_by(rows, & &1.page_id)
+
+    Enum.map(pages, fn page ->
+      rows =
+        rows_by_page
+        |> Map.get(page.id, [])
+        |> Enum.map(&%{row: &1, boxes: Map.get(boxes_by_row, &1.id, [])})
+
+      %{page: page, rows: rows}
+    end)
+  end
+
+  @doc """
+  Summarises what Post will change for `scan`: purchase and cash payment counts
+  and totals, how many staff balances change, and the excluded pages.
+
+  It applies the rules `post_scan/2` applies: an open box posts its read
+  amount, a confirmed or saved box its amount, an empty or unreadable box
+  nothing. For a posted scan it is what Post changed.
+  """
+  @spec will_post(Scan.t()) :: will_post()
+  def will_post(%Scan{} = scan) do
+    {excluded, active} =
+      scan |> list_review_pages() |> Enum.split_with(&(&1.page.excluded_at != nil))
+
+    posting =
+      for %{rows: rows} <- active,
+          %{row: row, boxes: boxes} <- rows,
+          box <- boxes,
+          amount = posting_amount(box),
+          amount != nil,
+          do: {row, box, amount}
+
+    {purchases, cash} = Enum.split_with(posting, fn {_, box, _} -> match?(%Purchase{}, box) end)
+
+    %{
+      purchases: length(purchases),
+      purchase_total: sum_amounts(purchases),
+      cash_payments: length(cash),
+      cash_total: sum_amounts(cash),
+      staff: posting |> Enum.uniq_by(fn {row, _, _} -> row.staff_sid || row.id end) |> length(),
+      excluded_pages: Enum.map(excluded, & &1.page)
+    }
+  end
+
+  @doc """
+  Saves a typed amount into a box that was read as empty, so it posts.
+
+  The reader writes no record for an empty box, so this writes one, decided as
+  saved. `kind` is `:price_box` or `:cash_paid_box`.
+  """
+  @spec add_box_amount(Scan.t(), Row.t(), :price_box | :cash_paid_box, pos_integer(), amount()) ::
+          {:ok, box()} | {:error, decision_error()}
+  def add_box_amount(%Scan{} = scan, %Row{} = row, kind, number, amount)
+      when kind in [:price_box, :cash_paid_box] do
+    schema = box_schema(to_string(kind))
+
+    with :ok <- editable(scan),
+         {:ok, row} <- fetch_row(scan, row),
+         {:ok, amount} <- parse_amount(amount) do
+      schema
+      |> struct()
+      |> schema.changeset(%{
+        row_id: row.id,
+        number: number,
+        review_state: "saved",
+        amount: amount
+      })
+      |> Repo.insert()
+    end
+  end
+
+  @doc """
+  Finds staff and Directory entries who may own a row, for a typed name or sid.
+
+  A seven-character sid with `?` for unread positions is ranked by matching
+  positions and keeps candidates with at least four. Anything else matches part
+  of a name or sid. A staff member hides the Directory entry with the same sid.
+  """
+  @spec find_row_owners(String.t()) :: [owner()]
+  def find_row_owners(query) when is_binary(query) do
+    query |> String.trim() |> String.upcase() |> do_find_row_owners()
+  end
+
+  defp do_find_row_owners(""), do: []
+
+  defp do_find_row_owners(query) do
+    if String.length(query) == 7 and String.contains?(query, "?") do
+      # ponytail: the Directory matches substrings only, so a misread sid is
+      # searched by its prefix before the first "?". Upgrade path: a Directory
+      # filter per known position.
+      prefix = query |> String.split("?") |> hd()
+
+      if(String.length(prefix) >= 3, do: prefix)
+      |> owner_pool()
+      |> Enum.map(&%{&1 | hits: position_hits(query, &1.sid)})
+      |> Enum.filter(&(&1.hits >= 4))
+      |> Enum.sort_by(&(-&1.hits))
+      |> Enum.take(5)
+    else
+      query
+      |> owner_pool()
+      |> Enum.filter(
+        &(String.contains?(&1.sid, query) or String.contains?(String.upcase(&1.name), query))
+      )
+      |> Enum.take(5)
+    end
+  end
+
+  defp owner_pool(directory_query) do
+    staff =
+      for s <- Accounts.list_staff(), is_nil(s.deactivated_at) do
+        %{
+          source: :staff,
+          sid: s.sid,
+          name: "#{s.first_name} #{s.last_name}",
+          hits: nil,
+          staff: s,
+          entry: nil
+        }
+      end
+
+    known = MapSet.new(staff, & &1.sid)
+
+    entries =
+      case directory_query && Directory.search(directory_query) do
+        {:ok, entries} -> entries
+        _no_entries -> []
+      end
+
+    directory =
+      for e <- entries, sid = Staff.normalize_sid(e.sid), not MapSet.member?(known, sid) do
+        %{
+          source: :directory,
+          sid: sid,
+          name: "#{e.first_name} #{e.last_name}",
+          hits: nil,
+          staff: nil,
+          entry: e
+        }
+      end
+
+    staff ++ directory
+  end
+
+  defp position_hits(query, sid) do
+    query
+    |> String.graphemes()
+    |> Enum.zip(String.graphemes(sid))
+    |> Enum.count(fn {a, b} -> a == b end)
+  end
+
+  # What a box posts. `confirm_open_boxes!/1` makes an open box post its read
+  # amount at Post, which is why an open box counts here.
+  defp posting_amount(%{review_state: "open", read_amount: read}), do: read
+
+  defp posting_amount(%{review_state: state, amount: amount})
+       when state in @posting_review_states,
+       do: amount
+
+  defp posting_amount(_box), do: nil
+
+  defp sum_amounts(items) do
+    Enum.reduce(items, Decimal.new("0.00"), fn {_, _, amount}, acc -> Decimal.add(acc, amount) end)
   end
 
   ## Ingest

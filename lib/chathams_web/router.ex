@@ -41,6 +41,7 @@ defmodule ChathamsWeb.Router do
     live "/sheets/print", ChathamsWeb.Admin.SheetPrintLive, :index
     live "/scans", ChathamsWeb.Admin.ScanLive, :index
     live "/scans/:id", ChathamsWeb.Admin.ScanLive, :show
+    live "/scans/:id/review", ChathamsWeb.Admin.ScanReviewLive, :review
     live "/scans/:id/corrections", ChathamsWeb.Admin.CorrectionsLive, :show
     admin_page("/payments", ChathamsWeb.Admin.PaymentsLive)
     admin_page("/adjustments", ChathamsWeb.Admin.AdjustmentsLive)

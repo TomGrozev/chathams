@@ -26,7 +26,11 @@ defmodule ChathamsWeb.Admin.DuplicateCompare do
   @price_box_count length(Template.price_boxes(1))
   @cash_box_count Template.cash_paid_box_count()
 
+  # The review toolbar's Compare pages link opens the view through
+  # `send_update/2`, which passes only these assigns.
   @impl Phoenix.LiveComponent
+  def update(%{action: :open}, socket), do: {:ok, assign(socket, open: true, error: nil)}
+
   def update(assigns, socket) do
     comparison = Ledger.duplicate_comparison(assigns.duplicate)
 

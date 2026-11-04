@@ -1,0 +1,1517 @@
+defmodule ChathamsWeb.Admin.ScanReviewLive do
+  @moduledoc """
+  The review screen: an admin works through one scan's flags, box after box,
+  and then posts the scan.
+
+  Every box, row and page the admin can open has a reference string (`ref`):
+  `p-ID` and `c-ID` for price and cash paid boxes, `e-ROW-KIND-NUMBER` for a
+  box read as empty, `r-ID` for a row, `d-ID` for a duplicate page decision and
+  `g-ID` for a page without corner markers.
+  """
+
+  use Blank.Web, :live_view
+  use Blank.Authorization, :scan
+
+  alias Chathams.Clock
+  alias Chathams.Ledger
+  alias Chathams.Ledger.{CashPaidBoxRead, Flag, Purchase}
+  alias Chathams.Scans
+  alias Chathams.Settings
+  alias Chathams.Sheet.Template
+  alias Chathams.Storage
+
+  on_mount {__MODULE__, :active_link}
+
+  @doc false
+  def on_mount(:active_link, _params, _session, socket) do
+    # Blank.Nav only assigns an active link for registered admin pages. This
+    # route is a LiveView inside the admin block, so give the layout a keyless
+    # link after Blank's own hook runs.
+    {:cont,
+     attach_hook(socket, :scan_review_active_link, :handle_params, fn _params, _uri, socket ->
+       {:cont, assign(socket, :active_link, %{key: :scans})}
+     end)}
+  end
+
+  # Order matters: the flag bar lists groups worst kind first, as in the
+  # prototype, so this is a keyword list rather than a map. `label` names one
+  # flag, `title` heads the card, and `short` counts the group in the flag bar.
+  @groups [
+    low_score_amount: %{
+      label: "Low-score amount",
+      title: "Low-score amounts",
+      short: {"amount", "amounts"}
+    },
+    cut_split_box: %{
+      label: "Cut-split box",
+      title: "Cut-split boxes",
+      short: {"cut-split", "cut-splits"}
+    },
+    handwritten_sid: %{
+      label: "Handwritten sid",
+      title: "Handwritten sids",
+      short: {"sid", "sids"}
+    },
+    duplicate_page: %{
+      label: "Duplicate page",
+      title: "Duplicate pages",
+      short: {"duplicate", "duplicates"}
+    },
+    page_flag: %{
+      label: "Page without markers",
+      title: "Pages without markers",
+      short: {"unread page", "unread pages"}
+    }
+  ]
+
+  @exclusion_reasons [
+    {"Duplicate", "duplicate"},
+    {"Blank page", "blank_page"},
+    {"Unreadable", "unreadable"},
+    {"Other", "other"}
+  ]
+
+  @impl Phoenix.LiveView
+  def mount(%{"id" => id}, _session, socket) do
+    scan = Scans.get_scan_for_review!(String.to_integer(id))
+    :ok = Ledger.ensure_ingested(scan)
+    settings = Settings.get()
+
+    socket =
+      socket
+      |> assign(scan: scan, page_title: "Review #{scan.original_file_name}")
+      |> assign(
+        sheet: %{
+          shop: settings.sheet_footer_line_1,
+          purchases: settings.sheet_purchases_heading,
+          cash_paid: settings.sheet_cash_paid_heading
+        }
+      )
+      |> assign(will_post_open: true, post_confirm: false, blockers: [], exclude: nil)
+      |> assign(owner_query: "", owners: [], amount_error: nil)
+      |> load()
+
+    first = List.first(socket.assigns.queue)
+    {:ok, select(socket, first)}
+  end
+
+  @impl Phoenix.LiveView
+  def render(assigns) do
+    current = Map.get(assigns.index, assigns.ref)
+    flag = current_flag(assigns.flags, assigns.ref)
+
+    dup_match =
+      case current do
+        {:duplicate, flag} -> Map.fetch!(assigns.dup_pages, flag.duplicate.id)
+        _ -> nil
+      end
+
+    assigns =
+      assign(assigns,
+        open?: assigns.scan.status == "in_review",
+        current: current,
+        flag: flag,
+        group_left: flag && group_left(assigns.flags, flag.kind),
+        match: dup_match,
+        threshold: Settings.get(:review_threshold),
+        reasons: @exclusion_reasons,
+        compare_ref: compare_ref(assigns.flags, assigns.page_number),
+        price_count: Template.price_box_count(),
+        cash_count: Template.cash_paid_box_count()
+      )
+
+    ~H"""
+    <div
+      id="review"
+      phx-hook=".ReviewFocus"
+      phx-window-keydown="escape"
+      phx-key="Escape"
+      class="rv space-y-4"
+    >
+      <header class="flex flex-wrap items-start gap-x-4 gap-y-2">
+        <div class="mr-auto min-w-0">
+          <h1 class="rv-title">{@scan.original_file_name}</h1>
+          <p id="scan-meta" class="rv-meta">
+            <span>Collection date {long_date(@scan.collected_on)}</span>
+            <span>{plural(@scan.page_count, "page", "pages")}</span>
+            <span :if={@scan.uploaded_at}>
+              Uploaded {long_time(@scan.uploaded_at)} by {person(@scan.uploaded_by)}
+            </span>
+          </p>
+        </div>
+        <div class="flex items-center gap-3">
+          <span
+            id="review-status"
+            class={["rv-status", if(@open?, do: "is-review", else: "is-posted")]}
+          >
+            {if @open?, do: "In review", else: "Posted"}
+          </span>
+          <span :if={@open?} id="flags-left" class="text-sm text-base-content/70">
+            {plural(@to_check, "flag", "flags")} left
+          </span>
+          <button
+            :if={@open?}
+            id="post-scan"
+            type="button"
+            class="rv-btn-primary rv-press"
+            disabled={@flags != []}
+            aria-describedby="post-checklist"
+            phx-click="open_post"
+          >
+            Post scan
+          </button>
+        </div>
+      </header>
+
+      <ChathamsWeb.ScanComponents.files_expired
+        :if={@scan.status == "expired"}
+        scan={@scan}
+        id="files-expired"
+      />
+      <div :if={@scan.posted_at} id="posted-banner" class="rv-banner">
+        <b>Scan posted by {person(@scan.posted_by)} on {long_time(@scan.posted_at)}.</b>
+        This scan is now read only.
+      </div>
+
+      <div class="grid items-stretch gap-4 lg:grid-cols-[minmax(0,1fr)_20rem]">
+        <div class="min-w-0 space-y-3">
+          <nav class="rv-pages" aria-label="Pages">
+            <.page_card
+              :for={%{page: page, rows: rows} <- @pages}
+              page={page}
+              rows={rows}
+              flags={@flags}
+              current?={page.number == @page_number}
+            />
+          </nav>
+
+          <div :if={@open?} id="flag-bar" class="rv-bar">
+            <span><b>{@to_check}</b> to check</span>
+            <span :if={@flag} id="current-flag" class="rv-bar-current">
+              <span class="rv-num is-current">{@numbers[@ref]}</span>
+              <span class="truncate">{flag_place(@flag)}</span>
+              <span :if={@flag.box && @flag.score} class="text-base-content/60">
+                {format_score(@flag.score)}
+              </span>
+            </span>
+            <span class="ml-auto flex gap-1.5">
+              <button
+                id="flag-previous"
+                type="button"
+                class="rv-btn rv-press"
+                phx-click="step"
+                phx-value-by="-1"
+              >
+                Previous
+              </button>
+              <button
+                id="flag-next"
+                type="button"
+                class="rv-btn rv-press"
+                phx-click="step"
+                phx-value-by="1"
+              >
+                Next
+              </button>
+            </span>
+            <span class="text-base-content/70">{group_counts(@flags)}</span>
+          </div>
+
+          <section
+            :for={%{page: page, rows: rows} <- @pages}
+            :if={page.number == @page_number}
+            id={"page-#{page.number}"}
+            class="space-y-3"
+            aria-label={"Page #{page.number}"}
+          >
+            <div class="rv-toolbar">
+              <span class="mr-auto text-base-content/70">Arrow keys move between boxes.</span>
+              <button
+                :if={@open? and @compare_ref}
+                id="compare-pages"
+                type="button"
+                class="rv-link rv-press"
+                phx-click="compare_pages"
+                phx-value-ref={@compare_ref}
+              >
+                Compare pages
+              </button>
+              <button
+                :if={@open? and is_nil(page.excluded_at)}
+                id="exclude-page"
+                type="button"
+                class="rv-link rv-press"
+                phx-click="open_exclude"
+                phx-value-page={page.id}
+              >
+                Exclude page…
+              </button>
+            </div>
+            <div :if={page.excluded_at} id={"page-excluded-#{page.number}"} class="rv-note-bar">
+              <span class="rv-chip is-grey">Excluded: {reason_label(page.exclusion_reason)}</span>
+              <span>
+                {if page.exclusion_note, do: "#{page.exclusion_note}. "}Nothing on this page changes a balance.
+              </span>
+              <button
+                :if={@open?}
+                id="include-page"
+                type="button"
+                class="rv-btn rv-press ml-auto"
+                phx-click="include_page"
+                phx-value-page={page.id}
+              >
+                Include page again
+              </button>
+            </div>
+            <p :if={page.status != "ok"} class="rv-note-bar">
+              The corner markers were not found, so nothing on this page was read.
+            </p>
+
+            <div class={["rv-sheet", page.excluded_at && "is-excluded"]}>
+              <div class="rv-sheet-title">
+                <span>{sheet_header(@sheet.shop, rows)}</span>
+                <span>{long_date(@scan.collected_on)}, page {page.number}</span>
+                <span class="rv-qr is-large" aria-hidden="true"></span>
+              </div>
+              <div class="rv-grid" aria-hidden="true">
+                <span class="rv-sheet-head">{@sheet.purchases}</span>
+                <span class="rv-sheet-head is-cash">{@sheet.cash_paid}</span>
+                <span :for={n <- 1..@price_count} class="rv-colnum">{n}</span>
+                <span
+                  :for={n <- 1..@cash_count}
+                  class={["rv-colnum", n == 1 && "is-cash-start"]}
+                >
+                  {n}
+                </span>
+              </div>
+              <div
+                :for={%{row: row, boxes: boxes} <- rows}
+                id={"row-#{page.number}-#{row.number}"}
+                class="rv-row"
+              >
+                <button
+                  type="button"
+                  id={"row-ref-r-#{row.id}"}
+                  class="rv-row-head"
+                  aria-current={to_string(row_current?(@current, row))}
+                  phx-click="select"
+                  phx-value-ref={"r-#{row.id}"}
+                >
+                  <span class="rv-row-num">{row.number}</span>
+                  <span :if={row.kind == "printed"} class="rv-qr" aria-hidden="true"></span>
+                  <i :if={blank_row?(row, boxes)} class="rv-row-blank">Blank row</i>
+                  <b :if={!blank_row?(row, boxes)} class="rv-row-name">{row_name(row)}</b>
+                  <span :if={!blank_row?(row, boxes)} class="rv-row-sid">
+                    {row.staff_sid || row.sid}
+                  </span>
+                  <span
+                    :if={n = @numbers["r-#{row.id}"]}
+                    class={["rv-num", @ref == "r-#{row.id}" && "is-current"]}
+                  >
+                    {n}
+                  </span>
+                </button>
+                <div :if={blank_row?(row, boxes)} class="rv-grid" aria-hidden="true">
+                  <span
+                    :for={n <- 1..(@price_count + @cash_count)}
+                    class={["rv-box is-blank", n == @price_count + 1 && "is-cash-start"]}
+                  >
+                  </span>
+                </div>
+                <div :if={!blank_row?(row, boxes)} class="rv-grid">
+                  <button
+                    :for={{ref, label, box} <- cells(row, boxes)}
+                    type="button"
+                    id={"box-#{ref}"}
+                    tabindex={if(@ref == ref, do: "0", else: "-1")}
+                    aria-label={label}
+                    aria-pressed={to_string(@ref == ref)}
+                    class={[
+                      "rv-box",
+                      box_class(box, @ref == ref, Map.has_key?(@numbers, ref), @threshold)
+                    ]}
+                    phx-click="select"
+                    phx-keydown="move"
+                    phx-value-ref={ref}
+                  >
+                    <.box_ink box={box} />
+                    <span :if={n = @numbers[ref]} class={["rv-num", @ref == ref && "is-current"]}>
+                      {n}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <aside class="rv-panel" aria-label="Current box and posting">
+          <div id="flag-card" class="rv-panel-card">
+            <.card
+              current={@current}
+              scan={@scan}
+              ref={@ref}
+              open?={@open?}
+              draft={@draft}
+              amount_error={@amount_error}
+              owners={@owners}
+              owner_query={@owner_query}
+              flag={@flag}
+              number={@numbers[@ref]}
+              group_left={@group_left}
+              match={@match}
+              threshold={@threshold}
+            />
+          </div>
+
+          <section id="will-post" class="rv-willpost">
+            <button
+              id="will-post-toggle"
+              type="button"
+              class="rv-willpost-toggle"
+              phx-click="toggle_will_post"
+              aria-expanded={to_string(@will_post_open)}
+            >
+              <span class="font-semibold">{if @open?, do: "Will post", else: "Posted"}</span>
+              <span id="will-post-line" class="ml-auto">
+                <b>{purchase_count(@will_post.purchases)}</b>, ${@will_post.purchase_total}
+              </span>
+              <.icon
+                name="hero-chevron-down-mini"
+                class={["rv-chevron size-4", !@will_post_open && "is-closed"]}
+              />
+            </button>
+            <div :if={@will_post_open} id="will-post-detail" class="space-y-3">
+              <dl class="rv-totals">
+                <dt>Purchases</dt>
+                <dd>{@will_post.purchases}, ${@will_post.purchase_total}</dd>
+                <dt>Cash payments</dt>
+                <dd>{@will_post.cash_payments}, ${@will_post.cash_total}</dd>
+                <dt>Staff whose balances change</dt>
+                <dd>{@will_post.staff}</dd>
+                <dt>Excluded pages</dt>
+                <dd id="will-post-excluded">{excluded_text(@will_post.excluded_pages)}</dd>
+              </dl>
+              <ul :if={@open?} id="post-checklist" class="rv-checklist">
+                <li
+                  :for={{id, text, done?} <- checklist(@flags)}
+                  id={"check-#{id}"}
+                  class={done? && "is-done"}
+                >
+                  <span class="rv-check-icon" aria-hidden="true">{if done?, do: "✓", else: "!"}</span>
+                  {text}
+                </li>
+              </ul>
+              <p :if={@open?} id="post-note" class="rv-post-note">
+                {if @flags == [],
+                  do: "Balances change only when you post.",
+                  else: post_off_text(@to_check)}
+              </p>
+            </div>
+          </section>
+        </aside>
+      </div>
+
+      <div
+        :if={@post_confirm}
+        id="post-dialog"
+        role="dialog"
+        aria-modal="true"
+        class="fixed inset-0 z-50 grid place-items-center bg-black/40"
+      >
+        <div class="w-96 rounded-xl bg-base-100 p-6 space-y-3">
+          <h2 class="text-lg font-semibold">Post this scan?</h2>
+          <p>
+            This posts: {purchase_count(@will_post.purchases)}, ${@will_post.purchase_total}; {cash_payment_count(
+              @will_post.cash_payments
+            )}; balances change for {@will_post.staff} staff.
+          </p>
+          <ul :if={@blockers != []} id="post-blockers" class="text-error text-sm">
+            <li :for={blocker <- @blockers}>{blocker_text(blocker)}</li>
+          </ul>
+          <div class="flex justify-end gap-2">
+            <button type="button" class="rv-btn rv-press" phx-click="close_dialog">Cancel</button>
+            <button
+              id="post-confirm"
+              type="button"
+              class="rv-btn-primary rv-press"
+              phx-click="post"
+            >
+              Post scan
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div
+        :if={@exclude}
+        id="exclude-dialog"
+        role="dialog"
+        aria-modal="true"
+        class="fixed inset-0 z-50 grid place-items-center bg-black/40"
+      >
+        <.form
+          for={@exclude}
+          id="exclude-form"
+          phx-submit="exclude_page"
+          class="w-96 rounded-xl bg-base-100 p-6 space-y-3"
+        >
+          <h2 class="text-lg font-semibold">Exclude page</h2>
+          <input type="hidden" name={@exclude[:page].name} value={@exclude[:page].value} />
+          <.input field={@exclude[:reason]} type="select" label="Reason" options={@reasons} />
+          <.input field={@exclude[:note]} type="text" label="Note" />
+          <div class="flex justify-end gap-2">
+            <button type="button" class="rv-btn rv-press" phx-click="close_dialog">Cancel</button>
+            <button type="submit" class="rv-btn-primary rv-press">Exclude page</button>
+          </div>
+        </.form>
+      </div>
+
+      <script :type={Phoenix.LiveView.ColocatedHook} name=".ReviewFocus">
+        export default {
+          mounted() {
+            this.handleEvent("review:focus", ({id}) => {
+              const el = document.getElementById(id)
+              if (!el) return
+              el.focus()
+              if (el.select) el.select()
+            })
+          }
+        }
+      </script>
+    </div>
+    """
+  end
+
+  attr :page, :map, required: true, doc: "the scan page"
+  attr :rows, :list, required: true, doc: "the page's rows with their boxes"
+  attr :flags, :list, required: true, doc: "the scan's open flags"
+  attr :current?, :boolean, required: true, doc: "whether the sheet shows this page"
+
+  defp page_card(assigns) do
+    assigns = assign(assigns, :state, page_state(assigns.page, assigns.flags))
+
+    ~H"""
+    <button
+      id={"page-chip-#{@page.number}"}
+      type="button"
+      class="rv-page-card rv-press"
+      aria-current={@current? && "page"}
+      phx-click="show_page"
+      phx-value-number={@page.number}
+    >
+      <span class="flex items-center justify-between gap-2">
+        <span class="font-semibold">Page {@page.number}</span>
+        <span class={["rv-chip", page_tone(@state)]}>{@state}</span>
+      </span>
+      <span id={"page-name-#{@page.number}"} class="rv-page-name">
+        {page_name(@page, @rows, @flags)}
+      </span>
+    </button>
+    """
+  end
+
+  attr :box, :any, required: true, doc: "a ledger box, or an empty cell tuple"
+
+  # The cut search split this box's ink, so the dashed line goes where the
+  # reader cut it, between the characters on either side.
+  defp box_ink(%{box: %{review_state: "open", cuts: [_ | _]}} = assigns) do
+    assigns = assign(assigns, :glyphs, glyphs(assigns.box))
+
+    ~H"""
+    <span class="rv-ink">
+      <span :for={g <- @glyphs}>
+        <span
+          :if={g.cut?}
+          class="rv-cut"
+          aria-hidden="true"
+        ></span>{g.glyph}
+      </span>
+    </span>
+    """
+  end
+
+  defp box_ink(assigns) do
+    ~H"""
+    <span class="rv-ink">{box_text(@box)}</span>
+    """
+  end
+
+  attr :number, :integer, default: nil, doc: "the flag's number, when the item is flagged"
+  attr :title, :string, required: true, doc: "where the item is on the scan"
+  attr :staff, :string, default: nil, doc: "the row's staff name and sid"
+
+  defp card_head(assigns) do
+    ~H"""
+    <div class="rv-card-head">
+      <span :if={@number} class="rv-num is-current is-large">{@number}</span>
+      <div class="min-w-0">
+        <h2 id="card-title" class="rv-card-title">{@title}</h2>
+        <p :if={@staff} id="card-staff" class="text-sm text-base-content/70">{@staff}</p>
+      </div>
+    </div>
+    """
+  end
+
+  attr :current, :any, required: true
+  attr :scan, :map, required: true
+  attr :ref, :string
+  attr :open?, :boolean
+  attr :draft, :string
+  attr :amount_error, :string
+  attr :owners, :list
+  attr :owner_query, :string
+  attr :flag, :any
+  attr :number, :integer
+  attr :group_left, :integer
+  attr :match, :any
+  attr :threshold, :any
+
+  defp card(%{current: nil} = assigns) do
+    ~H"""
+    <p id="card-empty" class="rv-card-text">
+      {if @open?,
+        do: "No flags left. Open any box to check it, or post the scan.",
+        else: "No flags left. This scan is posted, so every box is read only."}
+    </p>
+    """
+  end
+
+  defp card(%{current: {:box, page, row, box}} = assigns) do
+    assigns =
+      assign(assigns,
+        page: page,
+        row: row,
+        box: box,
+        crop: crop(page, row, box),
+        glyphs: glyphs(box)
+      )
+
+    ~H"""
+    <.card_head
+      number={@number}
+      title={"Page #{@page.number}, row #{@row.number}, #{box_name(@box)}"}
+      staff={staff_line(@row)}
+    />
+    <p :if={@flag} id="flag-meaning" class="rv-card-text">
+      <b>{group_title(@flag.kind)}</b>, {@group_left} to check. {flag_meaning(@flag, @threshold)}
+    </p>
+    <div id="box-crop" class="rv-crop">
+      <div :if={@crop} class="relative">
+        <img src={@crop.src} alt={"Handwriting in #{box_name(@box)}"} class="block max-w-full" />
+        <span
+          :for={{cut, i} <- Enum.with_index(@box.cuts || [])}
+          id={"cut-#{i}"}
+          class="rv-crop-cut"
+          style={"left: #{cut / @crop.width * 100}%"}
+        />
+      </div>
+      <p :if={!@crop} class="text-xs text-base-content/60">No image of this box.</p>
+      <ol id="box-characters" class="rv-readout" aria-label="Characters read">
+        <li :for={g <- @glyphs} class={["rv-glyph", g.cut? && "is-cut"]}>
+          <span class="rv-glyph-char">{g.glyph}</span>
+          <span
+            :if={g.score}
+            class={["rv-glyph-score", g.score < @threshold && "is-low", g.lowest? && "is-lowest"]}
+          >
+            {format_score(g.score)}
+          </span>
+        </li>
+      </ol>
+    </div>
+    <p id="box-state" class="rv-card-text">
+      Read as <b>{read_text(@box)}</b>{lowest_text(@box)}. {state_label(@box)}
+    </p>
+    <.amount_form
+      :if={@open?}
+      ref={@ref}
+      draft={@draft}
+      base={base_amount(@box)}
+      amount_error={@amount_error}
+    />
+    <div :if={@open?} class="rv-actions">
+      <button
+        id="mark-empty"
+        type="button"
+        class="rv-link is-strong rv-press"
+        phx-click="mark"
+        phx-value-as="empty"
+      >
+        Mark box empty
+      </button>
+      <button
+        id="mark-unreadable"
+        type="button"
+        class="rv-link is-strong rv-press"
+        phx-click="mark"
+        phx-value-as="unreadable"
+      >
+        Mark unreadable
+      </button>
+    </div>
+    """
+  end
+
+  defp card(%{current: {:empty, page, row, kind, number}} = assigns) do
+    assigns = assign(assigns, page: page, row: row, name: box_name(kind, number))
+
+    ~H"""
+    <.card_head
+      title={"Page #{@page.number}, row #{@row.number}, #{@name}"}
+      staff={staff_line(@row)}
+    />
+    <p class="rv-card-text">This box was read as empty.</p>
+    <.amount_form :if={@open?} ref={@ref} draft={@draft} base={nil} amount_error={@amount_error} />
+    """
+  end
+
+  defp card(%{current: {:row, page, row}} = assigns) do
+    assigns = assign(assigns, page: page, row: row)
+
+    ~H"""
+    <.card_head
+      number={@number}
+      title={"Page #{@page.number}, row #{@row.number}"}
+      staff={staff_line(@row)}
+    />
+    <p :if={@flag} id="flag-meaning" class="rv-card-text">
+      <b>{group_title(@flag.kind)}</b>, {@group_left} to check. {flag_meaning(@flag, @threshold)}
+    </p>
+    <ol id="sid-cells" class="rv-sidcells" aria-label="Sid characters read">
+      <li :for={cell <- @row.cells || []} class="rv-sidcell">
+        <span class="rv-glyph-char">{cell["char"]}</span>
+        <span class={["rv-glyph-score", cell["score"] < @threshold && "is-low"]}>
+          {format_score(cell["score"])}
+        </span>
+      </li>
+    </ol>
+    <p id="row-owner" class="rv-card-text">
+      {row_name(@row)}, <span class="font-mono">{@row.staff_sid || @row.sid}</span>
+    </p>
+    <div :if={@open?} class="space-y-3">
+      <.form
+        for={%{}}
+        id="owner-search"
+        phx-change="search_owners"
+        phx-submit="pick_first_owner"
+        class="space-y-1"
+      >
+        <label class="rv-label" for="owner-query">Search the Directory by sid or name</label>
+        <input
+          id="owner-query"
+          name="query"
+          value={@owner_query}
+          class="input input-sm w-full"
+          phx-debounce="200"
+          autocomplete="off"
+        />
+        <p class="text-xs text-base-content/70">Press Enter to match the first result.</p>
+      </.form>
+      <ul id="owners" class="space-y-1">
+        <li :for={{owner, i} <- Enum.with_index(@owners)}>
+          <button
+            id={"owner-#{i}"}
+            type="button"
+            class="rv-owner rv-press"
+            phx-click="pick_owner"
+            phx-value-index={i}
+          >
+            <span>{owner.name} <span class="font-mono">{owner.sid}</span></span>
+            <span class="rv-chip is-grey">
+              {if owner.source == :staff, do: "Staff", else: "Directory"}
+            </span>
+          </button>
+        </li>
+      </ul>
+      <.form for={%{}} id="create-staff" phx-submit="create_staff" class="space-y-1">
+        <p class="rv-label">Create staff (not in Directory)</p>
+        <input name="first_name" placeholder="First name" class="input input-sm w-full" required />
+        <input name="last_name" placeholder="Last name" class="input input-sm w-full" required />
+        <input
+          name="sid"
+          placeholder="sid"
+          class="input input-sm w-full font-mono"
+          value={sid_guess(@row)}
+        />
+        <button type="submit" class="rv-btn rv-press">Create staff</button>
+      </.form>
+    </div>
+    """
+  end
+
+  defp card(%{current: {:duplicate, flag}, match: match} = assigns) do
+    assigns = assign(assigns, dup: flag.duplicate, page: flag.page, match: match)
+
+    ~H"""
+    <.card_head number={@number} title={"Page #{@page.number} looks like a duplicate"} />
+    <p id="duplicate-match" class="rv-card-text">
+      {@dup.match_share}% of its boxes match page {@match.number} of {@match.scan.original_file_name}.
+      Posted, its amounts would count twice.
+    </p>
+    <div :if={@open?}>
+      <.live_component
+        module={ChathamsWeb.Admin.DuplicateCompare}
+        id={"duplicate-compare-#{@dup.id}"}
+        scan={@scan}
+        duplicate={@dup}
+      />
+    </div>
+    """
+  end
+
+  defp card(%{current: {:page, page}} = assigns) do
+    assigns = assign(assigns, page: page)
+
+    ~H"""
+    <.card_head number={@number} title={"Page #{@page.number} was not read"} />
+    <p class="rv-card-text">
+      The corner markers were not found. Exclude the page, or upload a better scan.
+    </p>
+    <button
+      :if={@open? and is_nil(@page.excluded_at)}
+      id="page-flag-exclude"
+      type="button"
+      class="rv-btn rv-press"
+      phx-click="open_exclude"
+      phx-value-page={@page.id}
+    >
+      Exclude page…
+    </button>
+    """
+  end
+
+  attr :ref, :string
+  attr :draft, :string
+  attr :base, :any
+  attr :amount_error, :string
+
+  defp amount_form(assigns) do
+    ~H"""
+    <.form for={%{}} id="amount-form" phx-change="draft" phx-submit="commit" class="rv-amount">
+      <label for={"amount-#{@ref}"} class="rv-label">Amount</label>
+      <div class="rv-amount-row">
+        <span class="rv-amount-field">
+          <span aria-hidden="true">$</span>
+          <input
+            id={"amount-#{@ref}"}
+            name="amount"
+            value={@draft}
+            inputmode="decimal"
+            autocomplete="off"
+            aria-describedby="amount-hint"
+          />
+        </span>
+        <button id="commit" type="submit" class="rv-btn-primary rv-press">
+          {commit_label(@draft, @base)}
+        </button>
+      </div>
+      <p :if={@amount_error} id="amount-error" class="text-sm text-error">{@amount_error}</p>
+      <p id="amount-hint" class="text-sm text-base-content/70">
+        Type the amount if it is wrong, then press Enter.
+      </p>
+    </.form>
+    """
+  end
+
+  ## Events
+
+  @impl Phoenix.LiveView
+  def handle_event("select", %{"ref" => ref}, socket), do: {:noreply, select(socket, ref)}
+
+  def handle_event("move", %{"key" => key, "ref" => ref}, socket)
+      when key in ~w(ArrowLeft ArrowRight ArrowUp ArrowDown) do
+    target = neighbour(socket.assigns, ref, key) || ref
+    {:noreply, socket |> select(target) |> push_event("review:focus", %{id: "box-#{target}"})}
+  end
+
+  def handle_event("move", _params, socket), do: {:noreply, socket}
+
+  def handle_event("escape", _params, %{assigns: %{post_confirm: true}} = socket),
+    do: {:noreply, assign(socket, post_confirm: false)}
+
+  def handle_event("escape", _params, %{assigns: %{exclude: %{}}} = socket),
+    do: {:noreply, assign(socket, exclude: nil)}
+
+  # The duplicate compare view is a child LiveComponent that also listens for
+  # Escape on the window. One press must close it without also dropping the
+  # admin's place, so the parent leaves a duplicate flag selected.
+  def handle_event("escape", _params, socket) do
+    case Map.get(socket.assigns.index, socket.assigns.ref) do
+      {:duplicate, _flag} -> {:noreply, socket}
+      _other -> {:noreply, select(socket, nil)}
+    end
+  end
+
+  def handle_event("step", %{"by" => by}, socket) do
+    %{queue: queue, ref: ref} = socket.assigns
+    index = Enum.find_index(queue, &(&1 == ref)) || -1
+    count = length(queue)
+    target = if count > 0, do: Enum.at(queue, Integer.mod(index + String.to_integer(by), count))
+    {:noreply, select(socket, target)}
+  end
+
+  def handle_event("show_page", %{"number" => number}, socket),
+    do: {:noreply, assign(socket, page_number: String.to_integer(number))}
+
+  # The compare view lives in the duplicate's card, so the toolbar link selects
+  # that flag first and then opens the compare view inside it.
+  def handle_event("compare_pages", %{"ref" => ref}, socket) do
+    {:duplicate, flag} = Map.fetch!(socket.assigns.index, ref)
+
+    send_update(ChathamsWeb.Admin.DuplicateCompare,
+      id: "duplicate-compare-#{flag.duplicate.id}",
+      action: :open
+    )
+
+    {:noreply, select(socket, ref)}
+  end
+
+  def handle_event("draft", %{"amount" => amount}, socket),
+    do: {:noreply, assign(socket, draft: amount, amount_error: nil)}
+
+  def handle_event("commit", %{"amount" => amount}, socket) do
+    %{scan: scan, ref: ref} = socket.assigns
+
+    result =
+      case Map.get(socket.assigns.index, ref) do
+        {:box, _page, _row, box} ->
+          commit_box(scan, box, amount)
+
+        {:empty, _page, row, kind, number} ->
+          Ledger.add_box_amount(scan, row, kind, number, amount)
+      end
+
+    decided(socket, result)
+  end
+
+  def handle_event("mark", %{"as" => as}, socket) do
+    {:box, _page, _row, box} = Map.fetch!(socket.assigns.index, socket.assigns.ref)
+
+    result =
+      case as do
+        "empty" -> Ledger.mark_box_empty(socket.assigns.scan, box)
+        "unreadable" -> Ledger.mark_box_unreadable(socket.assigns.scan, box)
+      end
+
+    decided(socket, result)
+  end
+
+  def handle_event("search_owners", %{"query" => query}, socket),
+    do: {:noreply, assign(socket, owner_query: query, owners: Ledger.find_row_owners(query))}
+
+  def handle_event("pick_first_owner", _params, %{assigns: %{owners: []}} = socket),
+    do: {:noreply, socket}
+
+  def handle_event("pick_first_owner", _params, socket), do: pick_owner(socket, 0)
+
+  def handle_event("pick_owner", %{"index" => index}, socket),
+    do: pick_owner(socket, String.to_integer(index))
+
+  def handle_event("create_staff", params, socket) do
+    {:row, _page, row} = Map.fetch!(socket.assigns.index, socket.assigns.ref)
+
+    attrs =
+      Map.take(params, ~w(first_name last_name sid))
+      |> Map.new(fn {k, v} -> {String.to_existing_atom(k), v} end)
+
+    decided(socket, Ledger.create_staff_for_row(socket.assigns.scan, row, attrs))
+  end
+
+  def handle_event("open_exclude", %{"page" => page_id}, socket) do
+    form = to_form(%{"page" => page_id, "reason" => "duplicate", "note" => ""}, as: :exclusion)
+    {:noreply, assign(socket, exclude: form)}
+  end
+
+  def handle_event("exclude_page", %{"exclusion" => params}, socket) do
+    page = find_page(socket.assigns.pages, params["page"])
+    reason = String.to_existing_atom(params["reason"])
+    note = if params["note"] == "", do: nil, else: params["note"]
+    opts = [note: note, audit_context: socket.assigns.audit_context]
+
+    case Ledger.exclude_page(socket.assigns.scan, page, reason, opts) do
+      {:ok, _page} ->
+        {:noreply, socket |> assign(exclude: nil) |> load() |> advance()}
+
+      {:error, :note_required} ->
+        errors = [note: {"Describe the reason.", []}]
+
+        {:noreply,
+         assign(socket,
+           exclude: to_form(params, as: :exclusion, errors: errors, action: :validate)
+         )}
+    end
+  end
+
+  def handle_event("include_page", %{"page" => page_id}, socket) do
+    page = find_page(socket.assigns.pages, page_id)
+
+    {:ok, _page} =
+      Ledger.include_page(socket.assigns.scan, page, audit_context: socket.assigns.audit_context)
+
+    {:noreply, load(socket)}
+  end
+
+  def handle_event("toggle_will_post", _params, socket),
+    do: {:noreply, update(socket, :will_post_open, &(!&1))}
+
+  def handle_event("open_post", _params, socket),
+    do: {:noreply, assign(socket, post_confirm: true, blockers: [])}
+
+  def handle_event("close_dialog", _params, socket),
+    do: {:noreply, assign(socket, post_confirm: false, exclude: nil)}
+
+  def handle_event("post", _params, socket) do
+    case Ledger.post_scan(socket.assigns.scan, audit_context: socket.assigns.audit_context) do
+      {:ok, scan} ->
+        scan = Scans.get_scan_for_review!(scan.id)
+        {:noreply, socket |> assign(scan: scan, post_confirm: false) |> load()}
+
+      {:error, {:blocked, blockers}} ->
+        {:noreply, socket |> assign(blockers: blockers) |> load()}
+
+      {:error, {:not_in_review, scan}} ->
+        {:noreply,
+         socket
+         |> assign(scan: Scans.get_scan_for_review!(scan.id), post_confirm: false)
+         |> load()}
+    end
+  end
+
+  ## Info
+
+  @impl Phoenix.LiveView
+  def handle_info({:duplicate_decided, _flag}, socket),
+    do: {:noreply, socket |> load() |> advance()}
+
+  ## State
+
+  defp load(socket) do
+    scan = socket.assigns.scan
+    pages = Ledger.list_review_pages(scan)
+    flags = Ledger.list_flags(scan)
+    refs = flags |> Enum.map(&flag_ref/1) |> Enum.uniq()
+    queue = Enum.uniq(Map.get(socket.assigns, :queue, []) ++ refs)
+
+    dup_pages =
+      for %Flag{kind: :duplicate_page, duplicate: dup} <- flags, into: %{} do
+        {dup.id, Scans.get_page_with_scan!(dup.matching_page_id)}
+      end
+
+    assign(socket,
+      pages: pages,
+      flags: flags,
+      to_check: length(refs),
+      numbers: refs |> Enum.with_index(1) |> Map.new(),
+      queue: queue,
+      index: build_index(pages, flags),
+      will_post: Ledger.will_post(scan),
+      dup_pages: dup_pages,
+      page_number: Map.get(socket.assigns, :page_number, 1)
+    )
+  end
+
+  defp select(socket, ref) do
+    current = ref && Map.get(socket.assigns.index, ref)
+
+    socket =
+      assign(socket,
+        ref: current && ref,
+        draft: draft_for(current),
+        amount_error: nil,
+        owner_query: "",
+        owners: []
+      )
+
+    socket = if current, do: assign(socket, page_number: page_of(current).number), else: socket
+    socket = if match?({:row, _, _}, current), do: search_for_row(socket, current), else: socket
+
+    if current && ref && socket.assigns.scan.status == "in_review",
+      do: push_event(socket, "review:focus", %{id: focus_id(current, ref)}),
+      else: socket
+  end
+
+  defp search_for_row(socket, {:row, _page, row}) do
+    query = row.sid || ""
+    assign(socket, owner_query: query, owners: Ledger.find_row_owners(query))
+  end
+
+  defp decided(socket, {:ok, _record}), do: {:noreply, socket |> load() |> advance()}
+
+  defp decided(socket, {:error, :posted}),
+    do: {:noreply, socket |> put_flash(:error, "This scan is already posted.") |> load()}
+
+  defp decided(socket, {:error, %Ecto.Changeset{}}),
+    do: {:noreply, assign(socket, amount_error: "Type an amount like 4.80.")}
+
+  defp decided(socket, {:error, _reason}),
+    do: {:noreply, put_flash(socket, :error, "That could not be saved.")}
+
+  # Moves to the next undecided flag after the current one, preferring flags
+  # that are still open over boxes already marked unreadable.
+  defp advance(socket) do
+    %{queue: queue, ref: ref, numbers: numbers, index: index} = socket.assigns
+    position = Enum.find_index(queue, &(&1 == ref)) || -1
+    {after_ref, before_ref} = Enum.split(queue, position + 1)
+    candidates = Enum.filter(after_ref ++ before_ref, &Map.has_key?(numbers, &1))
+
+    next =
+      Enum.find(candidates, &(not unreadable?(Map.get(index, &1)))) || List.first(candidates)
+
+    select(socket, next)
+  end
+
+  defp pick_owner(socket, i) do
+    {:row, _page, row} = Map.fetch!(socket.assigns.index, socket.assigns.ref)
+    owner = Enum.at(socket.assigns.owners, i)
+
+    result =
+      case owner.source do
+        :staff -> Ledger.match_row(socket.assigns.scan, row, owner.staff)
+        :directory -> Ledger.import_row_from_directory(socket.assigns.scan, row, owner.entry)
+      end
+
+    decided(socket, result)
+  end
+
+  defp commit_box(scan, box, amount) do
+    base = base_amount(box)
+
+    case Decimal.parse(String.trim(amount)) do
+      {typed, ""} when base != nil ->
+        if Decimal.equal?(typed, base) and box.review_state in ["open", "unreadable", "confirmed"],
+          do: Ledger.confirm_box(scan, box),
+          else: Ledger.save_box_amount(scan, box, amount)
+
+      _other ->
+        Ledger.save_box_amount(scan, box, amount)
+    end
+  end
+
+  ## Index of everything that can be opened
+
+  defp build_index(pages, flags) do
+    boxes =
+      for %{page: page, rows: rows} <- pages, %{row: row, boxes: boxes} <- rows, reduce: %{} do
+        acc ->
+          acc = Map.put(acc, "r-#{row.id}", {:row, page, row})
+
+          Enum.reduce(cells(row, boxes), acc, fn
+            {_ref, _label, :blank_row}, acc ->
+              acc
+
+            {ref, _label, {:empty, kind, number}}, acc ->
+              Map.put(acc, ref, {:empty, page, row, kind, number})
+
+            {ref, _label, box}, acc ->
+              Map.put(acc, ref, {:box, page, row, box})
+          end)
+      end
+
+    Enum.reduce(flags, boxes, fn
+      %Flag{kind: :duplicate_page} = flag, acc ->
+        Map.put(acc, flag_ref(flag), {:duplicate, flag})
+
+      %Flag{kind: :page_flag, page: page} = flag, acc ->
+        Map.put(acc, flag_ref(flag), {:page, page})
+
+      _flag, acc ->
+        acc
+    end)
+  end
+
+  defp cells(%{kind: "blank"} = row, []) do
+    [{"blank-#{row.id}", "Blank row", :blank_row}]
+  end
+
+  defp cells(row, boxes) do
+    price = for n <- 1..Template.price_box_count(), do: cell(row, boxes, :price_box, Purchase, n)
+
+    cash =
+      for n <- 1..Template.cash_paid_box_count(),
+          do: cell(row, boxes, :cash_paid_box, CashPaidBoxRead, n)
+
+    price ++ cash
+  end
+
+  defp cell(row, boxes, kind, schema, n) do
+    case Enum.find(boxes, &(&1.__struct__ == schema and &1.number == n)) do
+      nil ->
+        {"e-#{row.id}-#{kind}-#{n}", "Row #{row.number}, #{box_name(kind, n)}, empty",
+         {:empty, kind, n}}
+
+      box ->
+        {box_ref(box), "Row #{row.number}, #{box_name(box)}", box}
+    end
+  end
+
+  defp neighbour(%{pages: pages, page_number: page_number}, ref, key) do
+    %{rows: rows} = Enum.find(pages, &(&1.page.number == page_number))
+
+    grid =
+      Enum.map(rows, fn %{row: row, boxes: boxes} -> Enum.map(cells(row, boxes), &elem(&1, 0)) end)
+
+    row_i = Enum.find_index(grid, &(ref in &1))
+    col_i = row_i && Enum.find_index(Enum.at(grid, row_i), &(&1 == ref))
+
+    case {row_i, key} do
+      {nil, _key} -> nil
+      {_, "ArrowLeft"} -> Enum.at(Enum.at(grid, row_i), max(col_i - 1, 0))
+      {_, "ArrowRight"} -> Enum.at(Enum.at(grid, row_i), col_i + 1)
+      {_, "ArrowUp"} -> vertical(grid, row_i - 1, col_i, -1)
+      {_, "ArrowDown"} -> vertical(grid, row_i + 1, col_i, 1)
+    end
+  end
+
+  defp vertical(_grid, row_i, _col_i, _step) when row_i < 0, do: nil
+
+  defp vertical(grid, row_i, col_i, step) do
+    case Enum.at(grid, row_i) do
+      nil -> nil
+      [_single] -> vertical(grid, row_i + step, col_i, step)
+      cells -> Enum.at(cells, min(col_i, length(cells) - 1))
+    end
+  end
+
+  defp flag_ref(%Flag{box: %Purchase{id: id}}), do: "p-#{id}"
+  defp flag_ref(%Flag{box: %CashPaidBoxRead{id: id}}), do: "c-#{id}"
+  defp flag_ref(%Flag{kind: :handwritten_sid, row: row}), do: "r-#{row.id}"
+  defp flag_ref(%Flag{kind: :duplicate_page, duplicate: dup}), do: "d-#{dup.id}"
+  defp flag_ref(%Flag{kind: :page_flag, page: page}), do: "g-#{page.id}"
+
+  defp box_ref(%Purchase{id: id}), do: "p-#{id}"
+  defp box_ref(%CashPaidBoxRead{id: id}), do: "c-#{id}"
+
+  defp page_of({:box, page, _, _}), do: page
+  defp page_of({:empty, page, _, _, _}), do: page
+  defp page_of({:row, page, _}), do: page
+  defp page_of({:duplicate, flag}), do: flag.page
+  defp page_of({:page, page}), do: page
+
+  defp focus_id({:box, _, _, _}, ref), do: "amount-#{ref}"
+  defp focus_id({:empty, _, _, _, _}, ref), do: "amount-#{ref}"
+  defp focus_id({:row, _, _}, _ref), do: "owner-query"
+  defp focus_id(_current, _ref), do: "flag-card"
+
+  defp draft_for({:box, _, _, box}), do: amount_string(base_amount(box))
+  defp draft_for(_current), do: ""
+
+  defp unreadable?({:box, _, _, %{review_state: "unreadable"}}), do: true
+  defp unreadable?(_current), do: false
+
+  defp current_flag(flags, ref), do: Enum.find(flags, &(flag_ref(&1) == ref))
+
+  defp find_page(pages, id) do
+    id = String.to_integer(id)
+    Enum.find_value(pages, fn %{page: page} -> page.id == id && page end)
+  end
+
+  ## Crops
+
+  defp crop(%{read: read, number: _} = _page, row, box) when is_map(read) do
+    kind = if match?(%Purchase{}, box), do: "price_box", else: "cash_paid_box"
+
+    with %{} = row_read <- Enum.find(read["rows"] || [], &(&1["number"] == row.number)),
+         %{"crop_key" => key} when is_binary(key) <-
+           Enum.find(
+             row_read["boxes"] || [],
+             &(&1["kind"] == kind and &1["number"] == box.number)
+           ),
+         {:ok, bytes} <- Storage.get(key) do
+      %{src: "data:image/png;base64," <> Base.encode64(bytes), width: png_width(bytes)}
+    else
+      _missing -> nil
+    end
+  end
+
+  defp crop(_page, _row, _box), do: nil
+
+  defp png_width(<<_sig::binary-8, _len::32, "IHDR", width::32, _rest::binary>>) when width > 0,
+    do: width
+
+  defp png_width(_bytes), do: 1
+
+  ## Text
+
+  defp base_amount(%{review_state: state, amount: amount}) when state in ~w(confirmed saved),
+    do: amount
+
+  defp base_amount(%{read_amount: read}), do: read
+
+  defp commit_label(draft, base) do
+    case Decimal.parse(String.trim(draft || "")) do
+      {typed, ""} ->
+        if base && Decimal.equal?(typed, base),
+          do: "Confirm #{amount_string(base)}",
+          else: "Save #{draft |> String.trim()}"
+
+      _other ->
+        "Save"
+    end
+  end
+
+  defp amount_string(nil), do: ""
+  defp amount_string(%Decimal{} = d), do: d |> Decimal.round(2) |> Decimal.to_string(:normal)
+
+  defp purchase_count(1), do: "1 purchase"
+  defp purchase_count(n), do: "#{n} purchases"
+
+  defp cash_payment_count(1), do: "1 cash payment"
+  defp cash_payment_count(n), do: "#{n} cash payments"
+
+  defp box_name(%Purchase{number: n}), do: box_name(:price_box, n)
+  defp box_name(%CashPaidBoxRead{number: n}), do: box_name(:cash_paid_box, n)
+  defp box_name(:price_box, n), do: "price box #{n}"
+  defp box_name(:cash_paid_box, n), do: "cash paid box #{n}"
+
+  defp box_text({:empty, _kind, _n}), do: ""
+  defp box_text(%{review_state: "empty"}), do: "–"
+  defp box_text(%{review_state: "unreadable"}), do: "?"
+  defp box_text(box), do: amount_string(base_amount(box))
+
+  defp box_class({:empty, kind, n}, selected?, _flagged?, _threshold),
+    do: [selected? && "is-current", cash_start(kind, n)]
+
+  defp box_class(box, selected?, flagged?, threshold) do
+    [
+      selected? && "is-current",
+      cash_start(box),
+      flagged? && tint(box, threshold),
+      box.review_state == "empty" && "is-marked-empty"
+    ]
+  end
+
+  defp cash_start(%CashPaidBoxRead{number: n}), do: cash_start(:cash_paid_box, n)
+  defp cash_start(_box), do: nil
+  defp cash_start(:cash_paid_box, 1), do: "is-cash-start"
+  defp cash_start(_kind, _n), do: nil
+
+  # Two weak characters make a misread likely, so the box is tinted as a
+  # stronger warning than one weak character or a cut.
+  defp tint(%{review_state: "unreadable"}, _threshold), do: "is-unreadable"
+
+  defp tint(box, threshold) do
+    if Enum.count(box.characters || [], &(score(&1) < threshold)) >= 2,
+      do: "is-doubtful",
+      else: "is-flagged"
+  end
+
+  defp blank_row?(%{kind: "blank"}, []), do: true
+  defp blank_row?(_row, _boxes), do: false
+
+  defp row_current?({:box, _page, %{id: id}, _box}, %{id: id}), do: true
+  defp row_current?({:empty, _page, %{id: id}, _kind, _n}, %{id: id}), do: true
+  defp row_current?({:row, _page, %{id: id}}, %{id: id}), do: true
+  defp row_current?(_current, _row), do: false
+
+  defp state_label(%{review_state: "open"}), do: "Needs a check."
+  defp state_label(%{review_state: "confirmed", amount: a}), do: "Confirmed #{amount_string(a)}."
+  defp state_label(%{review_state: "saved", amount: a}), do: "Saved #{amount_string(a)}."
+  defp state_label(%{review_state: "empty"}), do: "Marked empty."
+
+  defp state_label(%{review_state: "unreadable"}),
+    do: "Marked unreadable: type a value or mark it empty."
+
+  defp read_text(%{read_amount: %Decimal{} = read}), do: amount_string(read)
+  defp read_text(box), do: Enum.map_join(box.characters || [], &char/1)
+
+  defp lowest_text(%{characters: [_ | _] = characters}),
+    do: ", lowest character #{characters |> Enum.map(&score/1) |> Enum.min() |> format_score()}"
+
+  defp lowest_text(_box), do: ""
+
+  # Pairs each digit of the read amount with its character's score, in reading
+  # order. The decimal point was never a character, so it has no score. A cut
+  # at x splits before the first character at or right of x.
+  defp glyphs(box) do
+    characters = box.characters || []
+    splits = MapSet.new(box.cuts || [], fn cut -> Enum.count(characters, &(x_px(&1) < cut)) end)
+    scores = Enum.map(characters, &score/1)
+    lowest = Enum.min(scores, fn -> nil end)
+
+    box
+    |> read_text()
+    |> String.graphemes()
+    |> Enum.map_reduce({scores, 0, false}, &glyph(&1, &2, splits, lowest))
+    |> elem(0)
+  end
+
+  defp glyph(g, {scores, digit, marked?}, splits, lowest) when g in ~w(0 1 2 3 4 5 6 7 8 9) do
+    {score, rest} = List.pop_at(scores, 0)
+    lowest? = not marked? and score != nil and score == lowest
+    cut? = digit > 0 and MapSet.member?(splits, digit)
+
+    {%{glyph: g, score: score, cut?: cut?, lowest?: lowest?},
+     {rest, digit + 1, marked? or lowest?}}
+  end
+
+  defp glyph(g, acc, _splits, _lowest),
+    do: {%{glyph: g, score: nil, cut?: false, lowest?: false}, acc}
+
+  defp x_px(%{"x_px" => x}), do: x
+  defp x_px(%{x_px: x}), do: x
+
+  defp char(%{"char" => c}), do: c
+  defp char(%{char: c}), do: c
+  defp score(%{"score" => s}), do: s
+  defp score(%{score: s}), do: s
+
+  defp format_score(nil), do: ""
+  defp format_score(score), do: :erlang.float_to_binary(score / 1, decimals: 2)
+
+  defp row_name(%{staff: %{first_name: first, last_name: last}}), do: "#{first} #{last}"
+  defp row_name(%{kind: "blank"}), do: "Blank row"
+  defp row_name(_row), do: "No staff matched"
+
+  defp sid_guess(%{sid: sid}) when is_binary(sid),
+    do: if(String.contains?(sid, "?"), do: "", else: sid)
+
+  defp sid_guess(_row), do: ""
+
+  defp flag_label(%Flag{kind: kind} = flag), do: "#{@groups[kind].label}: #{flag_place(flag)}"
+
+  defp flag_place(%Flag{page: page, row: row, box: box}) when not is_nil(box),
+    do: "Page #{page.number}, row #{row.number}, #{box_name(box)}"
+
+  defp flag_place(%Flag{page: page, row: row}) when not is_nil(row),
+    do: "Page #{page.number}, row #{row.number}"
+
+  defp flag_place(%Flag{page: page}), do: "Page #{page.number}"
+
+  defp group_title(kind), do: @groups[kind].title
+
+  defp group_left(flags, kind),
+    do: flags |> Enum.filter(&(&1.kind == kind)) |> Enum.uniq_by(&flag_ref/1) |> length()
+
+  defp flag_meaning(%Flag{kind: :low_score_amount}, threshold),
+    do:
+      "One character scored under #{format_score(threshold)}. Check the read against the handwriting."
+
+  defp flag_meaning(%Flag{kind: :cut_split_box}, _threshold),
+    do: "The handwriting crossed a box line, so the amount was read in two pieces."
+
+  defp flag_meaning(%Flag{kind: :handwritten_sid}, _threshold),
+    do: "The sid on this row did not match a staff member for sure."
+
+  defp flag_meaning(%Flag{kind: :page_flag}, _threshold),
+    do: "The corner markers were not found."
+
+  defp group_counts(flags) do
+    counts = Enum.frequencies_by(flags, & &1.kind)
+
+    for({kind, %{short: {one, many}}} <- @groups, n = counts[kind], do: plural(n, one, many))
+    |> Enum.join(", ")
+  end
+
+  defp checklist(flags) do
+    refs = fn pred -> flags |> Enum.filter(pred) |> Enum.uniq_by(&flag_ref/1) end
+    count = fn pred -> length(refs.(pred)) end
+    unreadable = count.(&match?(%Flag{box: %{review_state: "unreadable"}}, &1))
+
+    low =
+      count.(
+        &(&1.kind == :low_score_amount and not match?(%{review_state: "unreadable"}, &1.box))
+      )
+
+    cut = count.(&(&1.kind == :cut_split_box))
+    sids = count.(&(&1.kind == :handwritten_sid))
+    duplicates = refs.(&(&1.kind == :duplicate_page))
+    unread = count.(&(&1.kind == :page_flag))
+
+    [
+      {"low-score", to_check(low, "low-score amount", "low-score amounts"), low == 0},
+      {"cut-split", to_check(cut, "cut-split box", "cut-split boxes"), cut == 0},
+      {"unreadable", unreadable_text(unreadable), unreadable == 0},
+      {"sids", sids_text(sids), sids == 0},
+      {"duplicates", duplicates_text(duplicates), duplicates == []},
+      {"pages", unread_text(unread), unread == 0}
+    ]
+  end
+
+  defp to_check(0, _one, many), do: "No #{many} to check"
+  defp to_check(n, one, many), do: "#{plural(n, one, many)} to check"
+
+  defp unreadable_text(0), do: "No boxes marked unreadable"
+  defp unreadable_text(1), do: "1 box marked unreadable: type a value or mark it empty"
+  defp unreadable_text(n), do: "#{n} boxes marked unreadable: type values or mark them empty"
+
+  defp sids_text(0), do: "Every handwritten sid matched to staff"
+
+  defp sids_text(n),
+    do: "#{plural(n, "handwritten sid", "handwritten sids")} not matched to staff"
+
+  defp duplicates_text([]), do: "No duplicate pages to decide"
+  defp duplicates_text([flag]), do: "Page #{flag.page.number} duplicate not decided"
+
+  defp duplicates_text(flags),
+    do: "Pages #{Enum.map_join(flags, ", ", & &1.page.number)} duplicates not decided"
+
+  defp unread_text(0), do: "No pages without corner markers"
+  defp unread_text(n), do: "#{plural(n, "page", "pages")} without corner markers"
+
+  defp plural(1, one, _many), do: "1 #{one}"
+  defp plural(n, _one, many), do: "#{n} #{many}"
+
+  defp post_off_text(1), do: "Post scan is off until 1 item is done."
+  defp post_off_text(n), do: "Post scan is off until #{n} items are done."
+
+  defp blocker_text({:open_flag, flag}), do: flag_label(flag)
+  defp blocker_text({:undecided_duplicate, _dup}), do: "A duplicate page is not decided."
+  defp blocker_text({:row_without_staff, row}), do: "Row #{row.number} has no staff member."
+
+  defp page_state(%{excluded_at: at}, _flags) when not is_nil(at), do: "Excluded"
+
+  defp page_state(page, flags) do
+    page_flags = Enum.filter(flags, &(&1.page && &1.page.id == page.id))
+
+    case page_flags |> Enum.map(&flag_ref/1) |> Enum.uniq() |> length() do
+      0 -> "Done"
+      n -> "#{n} to check"
+    end
+  end
+
+  defp reason_label(reason) do
+    Enum.find_value(@exclusion_reasons, reason, fn {label, value} -> value == reason && label end)
+  end
+
+  defp person(%{name: name}) when is_binary(name) and name != "", do: name
+  defp person(%{email: email}), do: email
+  defp person(_user), do: "an admin"
+
+  defp long_date(%Date{} = date), do: Calendar.strftime(date, "%-d %b %Y")
+
+  defp long_time(%DateTime{} = at),
+    do: at |> DateTime.shift_zone!(Clock.zone()) |> Calendar.strftime("%-d %b %Y, %H:%M")
+
+  defp staff_line(row), do: "#{row_name(row)}, #{row.staff_sid || row.sid}"
+
+  defp excluded_text([]), do: "None"
+  defp excluded_text(pages), do: Enum.map_join(pages, ", ", &"Page #{&1.number}")
+
+  defp page_tone("Excluded"), do: "is-grey"
+  defp page_tone("Done"), do: "is-ok"
+  defp page_tone(_to_check), do: "is-flag"
+
+  defp page_name(%{exclusion_reason: "duplicate"}, _rows, _flags), do: "Duplicate"
+  defp page_name(%{status: status}, _rows, _flags) when status != "ok", do: "Not read"
+
+  defp page_name(page, rows, flags) do
+    if Enum.any?(flags, &(&1.kind == :duplicate_page and &1.page.id == page.id)),
+      do: "Duplicate",
+      else: sheet_kind(rows)
+  end
+
+  defp sheet_kind(rows) do
+    if Enum.any?(rows, &(&1.row.kind == "printed")), do: "Staff sheet", else: "Blank sheet"
+  end
+
+  defp sheet_header(shop, []), do: shop
+  defp sheet_header(shop, rows), do: "#{shop}, #{String.downcase(sheet_kind(rows))}"
+
+  # Several duplicate flags are rare; the toolbar link prefers the one on the
+  # page on screen, then the first.
+  defp compare_ref(flags, page_number) do
+    duplicates = Enum.filter(flags, &(&1.kind == :duplicate_page))
+    flag = Enum.find(duplicates, &(&1.page.number == page_number)) || List.first(duplicates)
+    flag && flag_ref(flag)
+  end
+end

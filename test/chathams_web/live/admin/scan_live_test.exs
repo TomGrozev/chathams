@@ -107,6 +107,14 @@ defmodule ChathamsWeb.Admin.ScanLiveTest do
     assert has_element?(view, "#scan-status-#{expired.id}", "Expired")
   end
 
+  test "a scan in review links to its review screen", %{conn: conn} do
+    review = scan_fixture(%{status: "in_review"})
+
+    {:ok, view, _html} = live(conn, "/admin/scans/#{review.id}")
+
+    assert has_element?(view, "#scan-review-link[href='/admin/scans/#{review.id}/review']")
+  end
+
   test "a failed reading shows Retry and Delete; retry moves it back to reading", %{conn: conn} do
     failed = scan_fixture(%{status: "failed", read_error: "Reading failed: bad pdf"})
 
