@@ -8,7 +8,6 @@ defmodule ChathamsWeb.PortalComponents do
   """
   use Phoenix.Component
 
-  alias Chathams.Ledger.CollectionHistory
   alias ChathamsWeb.Money
 
   @doc """
@@ -45,8 +44,7 @@ defmodule ChathamsWeb.PortalComponents do
   the balance does not change across it, so the older neighbour's closing
   balance is the right starting point.
   """
-  @spec with_brought_forward([CollectionHistory.t()]) ::
-          [{CollectionHistory.t(), Decimal.t()}]
+  @spec with_brought_forward([map()]) :: [{map(), Decimal.t()}]
   def with_brought_forward(history) when is_list(history) do
     openings =
       history
@@ -62,7 +60,7 @@ defmodule ChathamsWeb.PortalComponents do
   was bought, less what was paid, with any adjustment, giving the balance
   after it.
   """
-  attr :entry, CollectionHistory, required: true, doc: "the collection the sum is for"
+  attr :entry, :map, required: true, doc: "the collection the sum is for"
   attr :brought_forward, Decimal, required: true, doc: "the balance before this collection"
   attr :rest, :global, doc: "attributes for the list, such as an id"
 

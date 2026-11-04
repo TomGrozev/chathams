@@ -13,12 +13,13 @@ defmodule ChathamsWeb.Portal.ClaimsLive do
 
   alias Chathams.Claims
   alias Chathams.Clock
+  alias Chathams.Reminders
   alias Chathams.Settings
 
   @impl Phoenix.LiveView
   def render(assigns) do
     ~H"""
-    <Layouts.app flash={@flash} current={:claims}>
+    <Layouts.app flash={@flash} current={:claims} reminder={@reminder}>
       <section class="pt-page-head pt-rise">
         <h1 class="pt-title">Your claims</h1>
         <p class="pt-lede">
@@ -124,7 +125,8 @@ defmodule ChathamsWeb.Portal.ClaimsLive do
         {:noreply,
          socket
          |> put_flash(:info, "Claim sent. An admin will confirm it.")
-         |> assign(claims: Claims.list_claims(socket.assigns.current_staff), form: new_form())}
+         |> assign(claims: Claims.list_claims(socket.assigns.current_staff), form: new_form())
+         |> assign(reminder: Reminders.current(socket.assigns.current_staff))}
 
       {:error, changeset} ->
         {:noreply, assign(socket, form: to_form(changeset, as: :claim))}
@@ -137,7 +139,8 @@ defmodule ChathamsWeb.Portal.ClaimsLive do
         {:noreply,
          socket
          |> put_flash(:info, "Claim cancelled.")
-         |> assign(claims: Claims.list_claims(socket.assigns.current_staff))}
+         |> assign(claims: Claims.list_claims(socket.assigns.current_staff))
+         |> assign(reminder: Reminders.current(socket.assigns.current_staff))}
 
       {:error, :not_pending} ->
         {:noreply, put_flash(socket, :error, "That claim has already been decided.")}

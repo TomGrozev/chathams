@@ -3,11 +3,14 @@ defmodule ChathamsWeb.PortalLiveTest do
   # shares the test's DB sandbox connection.
   use ChathamsWeb.ConnCase, async: false
 
+  use Oban.Testing, repo: Chathams.Repo
+
   import Phoenix.LiveViewTest
   import Chathams.AccountsFixtures
   import Chathams.LedgerFixtures
   import Chathams.ProductsFixtures
 
+  alias Chathams.Claims
   alias Chathams.Ledger
   alias Chathams.Products
   alias Chathams.Settings
@@ -213,6 +216,87 @@ defmodule ChathamsWeb.PortalLiveTest do
 
       assert {:ok, _view, _html} = live(conn, "/admin/scans")
     end
+  end
+
+  describe "reminders" do
+    test "shows the banner with the same text and level as the reminder, on every portal page", %{
+      conn: conn
+    } do
+      staff = staff_fixture(%{email: "ada@example.com", not_in_directory: false})
+      posted_scan(staff, "20.00", %{collected_on: ~D[2026-11-01]})
+      reminder_settings()
+      today(~D[2026-11-09])
+      assert :ok = perform_job(Chathams.Reminders.Worker, %{})
+
+      conn = log_in(conn, identity: staff.sid)
+
+      {:ok, view, _html} = live(conn, ~p"/")
+      assert has_element?(view, "#reminder-banner", Settings.get(:reminder_text_normal))
+      assert has_element?(view, "#reminder-banner", "$20.00")
+      assert has_element?(view, "#reminder-banner", "$9.00")
+      assert has_element?(view, "#reminder-claim-link", "Claim a bank transfer")
+
+      {:ok, view, _html} = live(conn, ~p"/prices")
+      assert has_element?(view, "#reminder-banner", Settings.get(:reminder_text_normal))
+
+      {:ok, view, _html} = live(conn, ~p"/statement")
+      assert has_element?(view, "#statement-open", "Reminded")
+      assert has_element?(view, "#statement-open", "Normal")
+    end
+
+    test "a staff member in credit sees no banner", %{conn: conn} do
+      staff = staff_fixture(%{not_in_directory: false})
+
+      {:ok, _payment} =
+        Ledger.record_payment(%{
+          staff_sid: staff.sid,
+          amount: "2.00",
+          method: "bank_transfer",
+          received_on: ~D[2026-11-02]
+        })
+
+      {:ok, view, _html} = live(log_in(conn, identity: staff.sid), ~p"/")
+
+      refute has_element?(view, "#reminder-banner")
+    end
+
+    test "a pending claim clears the banner and cancelling it brings the banner back", %{
+      conn: conn
+    } do
+      staff = staff_fixture(%{email: "ada@example.com", not_in_directory: false})
+      posted_scan(staff, "20.00", %{collected_on: ~D[2026-11-01]})
+      reminder_settings()
+      today(~D[2026-11-09])
+
+      {:ok, view, _html} = live(log_in(conn, identity: staff.sid), ~p"/claims")
+      assert has_element?(view, "#reminder-banner")
+
+      view
+      |> form("#claim-form", claim: %{amount: "15.00", paid_on: "2026-11-09", note: ""})
+      |> render_submit()
+
+      refute has_element?(view, "#reminder-banner")
+
+      [claim] = Claims.list_claims(staff)
+      view |> element("#cancel-claim-#{claim.id}") |> render_click()
+
+      assert has_element?(view, "#reminder-banner")
+    end
+  end
+
+  defp reminder_settings do
+    Settings.ensure_exists!()
+    |> Ecto.Changeset.change(
+      reminder_limit: Decimal.new("9.00"),
+      reminder_interval_weeks: 1,
+      reminder_weekday: 1
+    )
+    |> Chathams.Repo.update!()
+  end
+
+  defp today(date) do
+    Application.put_env(:chathams, Chathams.Clock, today: date)
+    on_exit(fn -> Application.delete_env(:chathams, Chathams.Clock) end)
   end
 
   # Signs in the way the AD FS callback leaves a person: a Blank user with the

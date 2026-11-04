@@ -5,6 +5,8 @@ defmodule ChathamsWeb.Layouts do
   """
   use ChathamsWeb, :html
 
+  import ChathamsWeb.PortalComponents, only: [balance_text: 1, money: 1]
+
   # Embed all files in layouts/* within this module.
   # The default root.html.heex file contains the HTML
   # skeleton of your application, namely HTML headers
@@ -28,6 +30,10 @@ defmodule ChathamsWeb.Layouts do
     default: nil,
     values: [nil, :balance, :history, :statement, :claims, :prices],
     doc: "the portal page shown; nil hides the portal pages, as on the not-staff page"
+
+  attr :reminder, :map,
+    default: nil,
+    doc: "the banner content from `Chathams.Reminders.current/1`, nil when there is none"
 
   slot :inner_block, required: true
 
@@ -55,6 +61,23 @@ defmodule ChathamsWeb.Layouts do
       </header>
 
       <main class="pt-wrap pt-main">
+        <section
+          :if={@reminder}
+          id="reminder-banner"
+          class="pt-reminder"
+          data-level={@reminder.level}
+          role="status"
+        >
+          <p id="reminder-text" class="pt-reminder-text">{@reminder.text}</p>
+          <p class="pt-small">
+            Balance {balance_text(@reminder.balance)}, reminder limit {money(@reminder.limit)}.
+          </p>
+          <p class="pt-small">{@reminder.bank_details}</p>
+          <.link id="reminder-claim-link" navigate={~p"/claims"} class="pt-link">
+            Claim a bank transfer
+          </.link>
+        </section>
+
         {render_slot(@inner_block)}
       </main>
 

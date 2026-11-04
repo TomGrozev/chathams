@@ -12,11 +12,12 @@ defmodule ChathamsWeb.StaffAuth do
       member goes to their portal instead.
   """
 
-  import Phoenix.Component, only: [assign: 3]
+  import Phoenix.Component, only: [assign: 2]
   import Phoenix.LiveView, only: [redirect: 2]
 
   alias Blank.Accounts.User
   alias Chathams.Accounts
+  alias Chathams.Reminders
 
   # The key of the AD FS provider in `config :ueberauth, Ueberauth` (see
   # config/runtime.exs). Blank stores it as the user's `provider`.
@@ -27,8 +28,11 @@ defmodule ChathamsWeb.StaffAuth do
           {:cont | :halt, Phoenix.LiveView.Socket.t()}
   def on_mount(:staff, _params, _session, socket) do
     case staff_for(socket.assigns.current_user) do
-      nil -> {:halt, redirect(socket, to: "/not-staff")}
-      staff -> {:cont, assign(socket, :current_staff, staff)}
+      nil ->
+        {:halt, redirect(socket, to: "/not-staff")}
+
+      staff ->
+        {:cont, assign(socket, current_staff: staff, reminder: Reminders.current(staff))}
     end
   end
 

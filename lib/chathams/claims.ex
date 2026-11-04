@@ -64,6 +64,25 @@ defmodule Chathams.Claims do
   end
 
   @doc """
+  Sums every staff member's pending claims, one entry per staff member with
+  a pending claim.
+
+  The reminder test subtracts this from the balance, so a staff member who
+  has already claimed a transfer is not reminded for it.
+  """
+  @spec pending_totals() :: %{String.t() => Decimal.t()}
+  def pending_totals do
+    Repo.all(
+      from(c in PaymentClaim,
+        where: c.status == "pending",
+        group_by: c.staff_sid,
+        select: {c.staff_sid, sum(c.amount)}
+      )
+    )
+    |> Map.new()
+  end
+
+  @doc """
   Lists one staff member's pending claims, oldest paid date first.
 
   The admin payment form uses this to offer a claim for a hand-recorded bank

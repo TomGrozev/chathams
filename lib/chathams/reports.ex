@@ -20,6 +20,7 @@ defmodule Chathams.Reports do
   alias Chathams.Ledger
   alias Chathams.Ledger.{Adjustment, CashCount, Payment, Purchase}
   alias Chathams.Ledger.Row
+  alias Chathams.Reminders
   alias Chathams.Repo
   alias Chathams.Scans
   alias Chathams.Scans.Page
@@ -76,9 +77,9 @@ defmodule Chathams.Reports do
   @type adjustment_report :: %{adjustments: [Adjustment.t()], total: Decimal.t()}
 
   @typedoc """
-  One collection of a staff member's statement: its records, its claims and
-  the balance after it. `collected_on` nil is the open stretch since the last
-  collection.
+  One collection of a staff member's statement: its records, its claims, the
+  reminders sent into it and the balance after it. `collected_on` nil is the
+  open stretch since the last collection.
   """
   @type statement_entry :: %{
           collected_on: Date.t() | nil,
@@ -86,6 +87,7 @@ defmodule Chathams.Reports do
           payments: [Payment.t()],
           adjustments: [Adjustment.t()],
           claims: [Chathams.Claims.PaymentClaim.t()],
+          reminders: [Chathams.Reminders.Reminder.t()],
           closing_balance: Decimal.t()
         }
 
@@ -247,12 +249,13 @@ defmodule Chathams.Reports do
 
   @doc """
   Returns one staff member's statement: their history by collection, the
-  claims dated into each, and the running balance.
+  claims and reminders dated into each, and the running balance.
 
   The history and the closing balances come from `Chathams.Ledger.staff_history/1`,
   so the statement agrees with the portal and every report. A collection that
-  holds only a claim is kept, with the balance it closes at. Claims are listed
-  by the date they were paid.
+  holds only a claim or a reminder is kept, with the balance it closes at.
+  Claims are listed by the date they were paid and reminders by the day they
+  were sent.
   """
   @spec statement(Staff.t() | String.t()) :: statement()
   def statement(staff_or_sid) do
@@ -262,9 +265,10 @@ defmodule Chathams.Reports do
     entries =
       staff
       |> Ledger.staff_history()
-      |> Enum.map(&Map.put(&1, :claims, []))
+      |> Enum.map(&Map.merge(Map.from_struct(&1), %{claims: [], reminders: []}))
       |> Enum.into(%{}, &{&1.collected_on, &1})
       |> add_claims(Claims.list_claims(staff), dates, staff)
+      |> add_reminders(Reminders.list_reminders(staff), dates, staff)
       |> Map.values()
       |> Enum.sort(&newest_first?(&1.collected_on, &2.collected_on))
 
@@ -319,8 +323,17 @@ defmodule Chathams.Reports do
       payments: [],
       adjustments: [],
       claims: [],
+      reminders: [],
       closing_balance: balance_at(staff, collected_on)
     }
+  end
+
+  defp add_reminders(entries, reminders, dates, staff) do
+    Enum.reduce(reminders, entries, fn reminder, acc ->
+      key = closing_collection(dates, reminder.sent_on)
+      entry = Map.get_lazy(acc, key, fn -> empty_entry(key, staff) end)
+      Map.put(acc, key, %{entry | reminders: entry.reminders ++ [reminder]})
+    end)
   end
 
   defp balance_at(staff, nil), do: Ledger.balance(staff)

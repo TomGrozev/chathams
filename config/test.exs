@@ -41,7 +41,7 @@ config :chathams, Chathams.Storage,
 # behind a test.
 config :chathams, Oban,
   testing: :manual,
-  queues: [scan_reading: 1, scan_expiry: 1],
+  queues: [scan_reading: 1, scan_expiry: 1, reminders: 1],
   plugins: []
 
 # The PDF reader is slow; job and upload tests run on this stub

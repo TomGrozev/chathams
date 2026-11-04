@@ -14,7 +14,7 @@ defmodule ChathamsWeb.Portal.StatementLive do
   @impl Phoenix.LiveView
   def render(assigns) do
     ~H"""
-    <Layouts.app flash={@flash} current={:statement}>
+    <Layouts.app flash={@flash} current={:statement} reminder={@reminder}>
       <section class="pt-page-head pt-rise">
         <h1 class="pt-title">Your statement</h1>
         <p class="pt-lede">

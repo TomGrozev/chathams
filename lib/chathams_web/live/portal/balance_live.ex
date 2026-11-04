@@ -12,7 +12,7 @@ defmodule ChathamsWeb.Portal.BalanceLive do
   @impl Phoenix.LiveView
   def render(assigns) do
     ~H"""
-    <Layouts.app flash={@flash} current={:balance}>
+    <Layouts.app flash={@flash} current={:balance} reminder={@reminder}>
       <p class="pt-greeting pt-rise">Hello {@current_staff.first_name}.</p>
 
       <section id="balance-summary" class="pt-hero pt-rise" aria-labelledby="balance-label">

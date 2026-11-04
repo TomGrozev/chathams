@@ -10,7 +10,7 @@ defmodule ChathamsWeb.StatementComponents do
   use Phoenix.Component
 
   import ChathamsWeb.PortalComponents,
-    only: [collection_sum: 1, money: 1, with_brought_forward: 1]
+    only: [balance_text: 1, collection_sum: 1, money: 1, with_brought_forward: 1]
 
   alias Chathams.Ledger.{Adjustment, Payment}
   alias ChathamsWeb.Money
@@ -92,6 +92,19 @@ defmodule ChathamsWeb.StatementComponents do
         </p>
       </div>
 
+      <div :if={entry.reminders != []} class="pt-block">
+        <h3 class="pt-block-title">Reminded</h3>
+        <ul class="pt-lines">
+          <li :for={reminder <- entry.reminders} class="pt-line">
+            <span class="pt-what">
+              Reminder, {date(reminder.sent_on)}
+              <span class="pt-chip">{level_label(reminder.level)}</span>
+            </span>
+            <span class="pt-amount">{balance_text(reminder.balance)}</span>
+          </li>
+        </ul>
+      </div>
+
       <.collection_sum entry={entry} brought_forward={brought_forward} />
     </section>
     """
@@ -120,6 +133,9 @@ defmodule ChathamsWeb.StatementComponents do
   defp status_label("rejected"), do: "Rejected"
   defp status_label("cancelled"), do: "Cancelled"
   defp status_label(other), do: other
+
+  defp level_label(:firm), do: "Firm"
+  defp level_label(_level), do: "Normal"
 
   defp date(nil), do: ""
   defp date(date), do: Calendar.strftime(date, "%-d %B")

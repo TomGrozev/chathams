@@ -12,7 +12,7 @@ defmodule ChathamsWeb.Portal.PriceListLive do
   @impl Phoenix.LiveView
   def render(assigns) do
     ~H"""
-    <Layouts.app flash={@flash} current={:prices}>
+    <Layouts.app flash={@flash} current={:prices} reminder={@reminder}>
       <section class="pt-page-head pt-rise">
         <h1 class="pt-title">Price list</h1>
         <p class="pt-lede">Write the price in a box on your row of the sheet.</p>

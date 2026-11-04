@@ -209,11 +209,11 @@ if config_env() == :prod do
   # ## Background jobs
   #
   # Oban owns background work. Reading a scan runs here, two jobs per host,
-  # and the daily expiry run has its own single queue.
+  # and the daily expiry and reminder runs have their own single queue.
   config :chathams, Oban,
     repo: Chathams.Repo,
     timezone: optional_env.("TIME_ZONE", "Etc/UTC"),
-    queues: [scan_reading: 2, scan_expiry: 1]
+    queues: [scan_reading: 2, scan_expiry: 1, reminders: 1]
 
   config :chathams, :dns_cluster_query, System.get_env("DNS_CLUSTER_QUERY")
 

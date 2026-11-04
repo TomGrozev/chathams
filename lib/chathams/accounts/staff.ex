@@ -29,6 +29,7 @@ defmodule Chathams.Accounts.Staff do
           email: String.t() | nil,
           deactivated_at: DateTime.t() | nil,
           not_in_directory: boolean(),
+          reminder_streak: non_neg_integer(),
           inserted_at: DateTime.t() | nil,
           updated_at: DateTime.t() | nil
         }
@@ -41,6 +42,9 @@ defmodule Chathams.Accounts.Staff do
     field :email, :string
     field :deactivated_at, :utc_datetime
     field :not_in_directory, :boolean, default: true
+    # Consecutive reminders sent while the staff member stayed above the limit.
+    # Only `Chathams.Reminders` writes it.
+    field :reminder_streak, :integer, default: 0
 
     timestamps(type: :utc_datetime)
   end

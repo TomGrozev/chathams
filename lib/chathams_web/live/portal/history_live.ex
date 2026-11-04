@@ -19,7 +19,7 @@ defmodule ChathamsWeb.Portal.HistoryLive do
   @impl Phoenix.LiveView
   def render(assigns) do
     ~H"""
-    <Layouts.app flash={@flash} current={:history}>
+    <Layouts.app flash={@flash} current={:history} reminder={@reminder}>
       <section class="pt-page-head pt-rise">
         <h1 class="pt-title">Your history</h1>
         <p class="pt-lede">
