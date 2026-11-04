@@ -4,8 +4,7 @@ defmodule Chathams.Ledger.Payment do
 
   `method` is `"cash"` or `"bank_transfer"`. A cash payment created at Post
   carries `row_id` for the cash paid box it came from. A payment created by
-  confirming a payment claim carries `payment_claim_id`, and that field stays
-  nil until the claim ticket adds the claim table.
+  confirming a payment claim carries `payment_claim_id`, the claim it settles.
 
   Payments count in a balance by `received_on`. A payment on a page excluded
   before Post is never created; an exclusion after Post removes it from every

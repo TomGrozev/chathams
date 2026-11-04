@@ -698,15 +698,21 @@ defmodule Chathams.Ledger do
   recording admin is taken from `:audit_context`; a system actor is the
   fallback.
 
+  A payment created by confirming a payment claim also carries
+  `:payment_claim_id`. That link is the only case where a zero amount is
+  allowed, because a claim may be made at a zero balance.
+
   An unknown staff member, a method outside the two, or an amount that is not
-  greater than zero returns a changeset error and writes nothing.
+  greater than zero (without a claim link) returns a changeset error and
+  writes nothing.
   """
   @spec record_payment(map(), keyword()) :: {:ok, Payment.t()} | {:error, Ecto.Changeset.t()}
   def record_payment(attrs, opts \\ []) do
     audit_context = Keyword.get(opts, :audit_context, AuditLog.system())
+    payment_claim_id = attr(attrs, :payment_claim_id)
 
     with {:ok, staff} <- fetch_staff(attr(attrs, :staff_sid)),
-         {:ok, amount} <- positive_amount(attr(attrs, :amount)),
+         {:ok, amount} <- payment_amount(attr(attrs, :amount), payment_claim_id),
          {:ok, method} <- payment_method(attr(attrs, :method)),
          {:ok, received_on} <- date_or_today(attr(attrs, :received_on), Payment, :received_on) do
       Repo.transaction(fn ->
@@ -717,12 +723,14 @@ defmodule Chathams.Ledger do
             amount: amount,
             method: method,
             received_on: received_on,
-            recorded_by_id: actor_id(audit_context)
+            recorded_by_id: actor_id(audit_context),
+            payment_claim_id: payment_claim_id
           })
           |> Repo.insert!()
 
         Audit.log!(audit_context, "app.payment_recorded", %{
           payment_id: payment.id,
+          payment_claim_id: payment.payment_claim_id,
           staff_sid: payment.staff_sid,
           amount: Decimal.to_string(payment.amount),
           method: payment.method,
@@ -1790,6 +1798,23 @@ defmodule Chathams.Ledger do
       else
         {:error, invalid_for(Payment, :amount, "must be greater than zero")}
       end
+    end
+  end
+
+  # A claim may be made at zero and in credit, so its payment may be zero.
+  defp payment_amount(value, nil), do: positive_amount(value)
+
+  defp payment_amount(value, _payment_claim_id) do
+    case parse_decimal(value, Payment) do
+      {:ok, amount} ->
+        if Decimal.negative?(amount) do
+          {:error, invalid_for(Payment, :amount, "must not be negative")}
+        else
+          {:ok, amount}
+        end
+
+      error ->
+        error
     end
   end
 

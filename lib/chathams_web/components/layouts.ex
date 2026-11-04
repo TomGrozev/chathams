@@ -26,7 +26,7 @@ defmodule ChathamsWeb.Layouts do
 
   attr :current, :atom,
     default: nil,
-    values: [nil, :balance, :history, :prices],
+    values: [nil, :balance, :history, :claims, :prices],
     doc: "the portal page shown; nil hides the portal pages, as on the not-staff page"
 
   slot :inner_block, required: true
@@ -67,6 +67,7 @@ defmodule ChathamsWeb.Layouts do
     [
       {:balance, "Balance", ~p"/"},
       {:history, "History", ~p"/history"},
+      {:claims, "Claims", ~p"/claims"},
       {:prices, "Price list", ~p"/prices"}
     ]
   end

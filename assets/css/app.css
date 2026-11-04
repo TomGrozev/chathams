@@ -495,6 +495,25 @@
   .pt-notice { width: 100%; max-width: 32rem; display: flex; flex-direction: column; align-items: center; gap: 1rem; padding: 2.75rem 2rem; border-radius: 24px; text-align: center; }
   .pt-notice-text { font-size: clamp(1.375rem, 4.5vw, 1.75rem); font-weight: 650; letter-spacing: -0.02em; line-height: 1.25; text-wrap: balance; }
 
+  /* Claims: one form card and a stack of claims, each with its state. */
+  .pt-claim { display: flex; flex-direction: column; gap: 0.75rem; margin-bottom: 1rem; }
+  .pt-claim-reason { font-size: 0.9375rem; font-weight: 600; color: #9a3412; }
+  .pt-chip { flex: none; padding: 0.1875rem 0.625rem; border-radius: 999px; font-size: 0.8125rem; font-weight: 650; }
+  .pt-chip.is-pending { background: #fef3c7; color: #92400e; }
+  .pt-chip.is-confirmed { background: #dcfce7; color: #166534; }
+  .pt-chip.is-rejected { background: #fee2e2; color: #991b1b; }
+  .pt-chip.is-cancelled { background: var(--pt-sunk); color: var(--pt-ink-2); }
+  .pt-form { display: flex; flex-direction: column; gap: 0.75rem; margin-top: 0.75rem; }
+  .pt-form .fieldset { margin-bottom: 0; }
+  .pt-form .label { font-size: 0.875rem; font-weight: 600; color: var(--pt-ink-2); }
+  .pt-input { width: 100%; padding: 0.625rem 0.75rem; border: 1px solid var(--pt-line); border-radius: 10px; background: var(--pt-surface); color: var(--pt-ink); font: inherit; }
+  .pt-input:focus { outline: 2px solid var(--pt-accent); outline-offset: 1px; border-color: transparent; }
+  .pt-form .error { font-size: 0.8125rem; color: #991b1b; }
+  .pt-button { align-self: flex-start; padding: 0.625rem 1.125rem; border-radius: 10px; background: var(--pt-accent); color: #fff; font: inherit; font-weight: 650; cursor: pointer; }
+  .pt-button:hover { background: #152c6d; }
+  .pt-button.is-quiet { background: var(--pt-sunk); color: var(--pt-ink-2); box-shadow: inset 0 0 0 1px var(--pt-line); }
+  .pt-button.is-quiet:hover { color: var(--pt-ink); background: #eceef3; }
+
   /* Motion: each block rises a little and settles once on load, a step after the one above. */
   @keyframes pt-rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
   @keyframes pt-fade { from { opacity: 0; } to { opacity: 1; } }

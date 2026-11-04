@@ -44,6 +44,7 @@ defmodule ChathamsWeb.Router do
       on_mount: [{Blank.Plugs.Auth, :ensure_authenticated}, {ChathamsWeb.StaffAuth, :staff}] do
       live "/", Portal.BalanceLive, :index
       live "/history", Portal.HistoryLive, :index
+      live "/claims", Portal.ClaimsLive, :index
       live "/prices", Portal.PriceListLive, :index
     end
 
@@ -67,6 +68,7 @@ defmodule ChathamsWeb.Router do
     live "/scans/:id/review", ChathamsWeb.Admin.ScanReviewLive, :review
     live "/scans/:id/corrections", ChathamsWeb.Admin.CorrectionsLive, :show
     admin_page("/payments", ChathamsWeb.Admin.PaymentsLive)
+    admin_page("/payment-claims", ChathamsWeb.Admin.PaymentClaimsLive)
     admin_page("/adjustments", ChathamsWeb.Admin.AdjustmentsLive)
     admin_page("/cash-counts", ChathamsWeb.Admin.CashCountsLive)
     admin_page("/products", ChathamsWeb.Admin.ProductsLive)
