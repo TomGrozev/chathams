@@ -36,6 +36,7 @@ defmodule Chathams.Ledger do
 
   alias Chathams.Ledger.{
     Adjustment,
+    CashCount,
     CashPaidBoxRead,
     Collection,
     DuplicateFlag,
@@ -46,6 +47,7 @@ defmodule Chathams.Ledger do
     Row
   }
 
+  alias Chathams.Clock
   alias Chathams.Repo
   alias Chathams.Scans.{Page, Scan}
   alias Chathams.Settings
@@ -575,6 +577,282 @@ defmodule Chathams.Ledger do
   end
 
   @doc """
+  Records a payment an admin received by hand.
+
+  `attrs` holds `:staff_sid`, `:amount`, `:method` (`"cash"` or
+  `"bank_transfer"`) and optional `:received_on`, which defaults to today. The
+  recording admin is taken from `:audit_context`; a system actor is the
+  fallback.
+
+  An unknown staff member, a method outside the two, or an amount that is not
+  greater than zero returns a changeset error and writes nothing.
+  """
+  @spec record_payment(map(), keyword()) :: {:ok, Payment.t()} | {:error, Ecto.Changeset.t()}
+  def record_payment(attrs, opts \\ []) do
+    audit_context = Keyword.get(opts, :audit_context, AuditLog.system())
+
+    with {:ok, staff} <- fetch_staff(attr(attrs, :staff_sid)),
+         {:ok, amount} <- positive_amount(attr(attrs, :amount)),
+         {:ok, method} <- payment_method(attr(attrs, :method)),
+         {:ok, received_on} <- date_or_today(attr(attrs, :received_on), Payment, :received_on) do
+      Repo.transaction(fn ->
+        payment =
+          %Payment{}
+          |> Payment.changeset(%{
+            staff_sid: staff.sid,
+            amount: amount,
+            method: method,
+            received_on: received_on,
+            recorded_by_id: actor_id(audit_context)
+          })
+          |> Repo.insert!()
+
+        Audit.log!(audit_context, "app.payment_recorded", %{
+          payment_id: payment.id,
+          staff_sid: payment.staff_sid,
+          amount: Decimal.to_string(payment.amount),
+          method: payment.method,
+          received_on: Date.to_iso8601(payment.received_on)
+        })
+
+        payment
+      end)
+    end
+  end
+
+  @doc """
+  Records an adjustment to a staff member's balance.
+
+  `amount` is signed: positive adds what the staff member owes, negative takes
+  away. `reason` is trimmed and required. `:entry_date` defaults to today. The
+  entering admin is taken from `:audit_context`.
+  """
+  @spec record_adjustment(map(), keyword()) ::
+          {:ok, Adjustment.t()} | {:error, Ecto.Changeset.t()}
+  def record_adjustment(attrs, opts \\ []) do
+    audit_context = Keyword.get(opts, :audit_context, AuditLog.system())
+
+    with {:ok, staff} <- fetch_staff(attr(attrs, :staff_sid)),
+         {:ok, amount} <- signed_amount(attr(attrs, :amount)),
+         {:ok, reason} <- present_reason(attr(attrs, :reason)),
+         {:ok, entry_date} <- date_or_today(attr(attrs, :entry_date), Adjustment, :entry_date) do
+      Repo.transaction(fn ->
+        adjustment =
+          %Adjustment{}
+          |> Adjustment.changeset(%{
+            staff_sid: staff.sid,
+            amount: amount,
+            reason: reason,
+            entry_date: entry_date,
+            entered_by_id: actor_id(audit_context)
+          })
+          |> Repo.insert!()
+
+        Audit.log!(audit_context, "app.adjustment_recorded", %{
+          adjustment_id: adjustment.id,
+          staff_sid: adjustment.staff_sid,
+          amount: Decimal.to_string(adjustment.amount),
+          reason: adjustment.reason,
+          entry_date: Date.to_iso8601(adjustment.entry_date)
+        })
+
+        adjustment
+      end)
+    end
+  end
+
+  @doc """
+  Records a count of the cash box.
+
+  A cash count changes no balance and links to no scan. `:counted_on` defaults
+  to today. The counting admin is taken from `:audit_context`.
+  """
+  @spec record_cash_count(map(), keyword()) :: {:ok, CashCount.t()} | {:error, Ecto.Changeset.t()}
+  def record_cash_count(attrs, opts \\ []) do
+    audit_context = Keyword.get(opts, :audit_context, AuditLog.system())
+
+    with {:ok, amount} <- non_negative_amount(attr(attrs, :amount)),
+         {:ok, counted_on} <- date_or_today(attr(attrs, :counted_on), CashCount, :counted_on) do
+      Repo.transaction(fn ->
+        cash_count =
+          %CashCount{}
+          |> CashCount.changeset(%{
+            amount: amount,
+            counted_on: counted_on,
+            counted_by_id: actor_id(audit_context)
+          })
+          |> Repo.insert!()
+
+        Audit.log!(audit_context, "app.cash_count_recorded", %{
+          cash_count_id: cash_count.id,
+          amount: Decimal.to_string(cash_count.amount),
+          counted_on: Date.to_iso8601(cash_count.counted_on)
+        })
+
+        cash_count
+      end)
+    end
+  end
+
+  @doc """
+  Returns true when a scan is posted or has expired after posting.
+
+  A posted scan is read-only except for corrections and page exclusions.
+  """
+  @spec posted?(Scan.t()) :: boolean()
+  def posted?(%Scan{status: status}), do: status in @posted_statuses
+
+  @doc """
+  Corrects the amount of a purchase on a posted scan.
+
+  This is the only edit path after Post. `reason` is trimmed and required. The
+  purchase keeps its read amount; only `amount` changes, and the audit log
+  keeps the old value, the new value, the reason and the admin.
+
+  A scan that is not posted returns `{:error, :not_posted}`; a purchase that
+  does not belong to the scan returns `{:error, :not_found}`.
+  """
+  @spec correct_purchase(Scan.t(), Purchase.t(), amount(), String.t(), keyword()) ::
+          {:ok, Purchase.t()} | {:error, :not_posted | :not_found | Ecto.Changeset.t()}
+  def correct_purchase(%Scan{} = scan, %Purchase{} = purchase, amount, reason, opts \\ []) do
+    audit_context = Keyword.get(opts, :audit_context, AuditLog.system())
+
+    with :ok <- posted(scan),
+         {:ok, purchase} <- fetch_box(scan, purchase),
+         {:ok, purchase} <- with_posted_amount(purchase),
+         {:ok, amount} <- parse_amount(amount),
+         {:ok, reason} <- present_reason(reason) do
+      Repo.transaction(fn ->
+        corrected =
+          purchase
+          |> Purchase.changeset(%{amount: amount, review_state: "saved"})
+          |> Repo.update!()
+
+        Audit.log!(audit_context, "app.purchase_corrected", %{
+          purchase_id: corrected.id,
+          scan_id: scan.id,
+          old_amount: Decimal.to_string(purchase.amount),
+          new_amount: Decimal.to_string(corrected.amount),
+          reason: reason
+        })
+
+        corrected
+      end)
+    end
+  end
+
+  @doc """
+  Corrects the amount of a cash payment created from a posted scan.
+
+  A posted scan is read-only except for corrections. The payment keeps its
+  staff member, method and `received_on`; only `amount` changes, and the audit
+  log keeps the old value, the new value, the reason and the admin.
+
+  A scan that is not posted returns `{:error, :not_posted}`. A payment that
+  does not belong to a row of this scan returns `{:error, :not_found}`.
+  """
+  @spec correct_payment(Scan.t(), Payment.t(), amount(), String.t(), keyword()) ::
+          {:ok, Payment.t()} | {:error, :not_posted | :not_found | Ecto.Changeset.t()}
+  def correct_payment(%Scan{} = scan, %Payment{} = payment, amount, reason, opts \\ []) do
+    audit_context = Keyword.get(opts, :audit_context, AuditLog.system())
+
+    with :ok <- posted(scan),
+         {:ok, payment} <- fetch_scan_payment(scan, payment),
+         {:ok, amount} <- non_negative_payment_amount(amount),
+         {:ok, reason} <- present_reason(reason) do
+      Repo.transaction(fn ->
+        corrected =
+          payment
+          |> Payment.changeset(%{amount: amount})
+          |> Repo.update!()
+
+        Audit.log!(audit_context, "app.payment_corrected", %{
+          payment_id: corrected.id,
+          scan_id: scan.id,
+          staff_sid: corrected.staff_sid,
+          old_amount: Decimal.to_string(payment.amount),
+          new_amount: Decimal.to_string(corrected.amount),
+          reason: reason
+        })
+
+        corrected
+      end)
+    end
+  end
+
+  @doc """
+  Lists the cash payments created from a posted scan, by page and row.
+  """
+  @spec payments_for_scan(Scan.t()) :: [Payment.t()]
+  def payments_for_scan(%Scan{id: scan_id}) do
+    Repo.all(
+      from pay in Payment,
+        join: r in Row,
+        on: r.id == pay.row_id,
+        join: p in Page,
+        on: p.id == r.page_id,
+        where: p.scan_id == ^scan_id,
+        order_by: [asc: p.number, asc: r.number, asc: pay.id],
+        preload: [:staff, row: [:page, :staff]]
+    )
+  end
+
+  @doc """
+  Lists payments, newest received date first, with staff and recorder loaded.
+  """
+  @spec list_payments() :: [Payment.t()]
+  def list_payments do
+    Repo.all(
+      from p in Payment,
+        order_by: [desc: p.received_on, desc: p.id],
+        preload: [:staff, :recorded_by]
+    )
+  end
+
+  @doc """
+  Lists adjustments, newest entry date first, with staff and entrant loaded.
+  """
+  @spec list_adjustments() :: [Adjustment.t()]
+  def list_adjustments do
+    Repo.all(
+      from a in Adjustment,
+        order_by: [desc: a.entry_date, desc: a.id],
+        preload: [:staff, :entered_by]
+    )
+  end
+
+  @doc """
+  Lists cash counts, newest count date first, with the counter loaded.
+  """
+  @spec list_cash_counts() :: [CashCount.t()]
+  def list_cash_counts do
+    Repo.all(
+      from c in CashCount,
+        order_by: [desc: c.counted_on, desc: c.id],
+        preload: [:counted_by]
+    )
+  end
+
+  @doc """
+  Lists the price box reads of `scan`, in page, row and box order.
+
+  Each purchase has its row, the row's page and the row's staff member loaded.
+  """
+  @spec list_purchases(Scan.t()) :: [Purchase.t()]
+  def list_purchases(%Scan{} = scan) do
+    from(pu in Purchase,
+      join: r in Row,
+      on: r.id == pu.row_id,
+      join: p in Page,
+      on: p.id == r.page_id,
+      where: p.scan_id == ^scan.id,
+      order_by: [p.number, r.number, pu.number],
+      preload: [row: [:page, :staff]]
+    )
+    |> Repo.all()
+  end
+
+  @doc """
   Returns every collection, newest first, with its derived period and scans.
 
   Scans with the same `collected_on` form one collection. Collections are
@@ -1075,6 +1353,10 @@ defmodule Chathams.Ledger do
     fetch_box(scan_id, CashPaidBoxRead, id)
   end
 
+  defp fetch_box(%Scan{id: scan_id}, %Payment{id: id}) do
+    fetch_box(scan_id, Payment, id)
+  end
+
   defp fetch_box(scan_id, schema, id) do
     query =
       from b in schema,
@@ -1145,6 +1427,132 @@ defmodule Chathams.Ledger do
       nil -> {:error, invalid_employee(sid)}
       staff -> {:ok, staff}
     end
+  end
+
+  defp fetch_staff(_sid), do: {:error, invalid_employee(nil)}
+
+  defp fetch_scan_payment(scan, payment), do: fetch_box(scan, payment)
+
+  defp with_posted_amount(%Purchase{amount: nil}), do: {:error, :not_found}
+  defp with_posted_amount(%Purchase{} = purchase), do: {:ok, purchase}
+
+  defp posted(scan) do
+    case editable(scan) do
+      :ok -> {:error, :not_posted}
+      {:error, :posted} -> :ok
+      {:error, :not_found} -> {:error, :not_found}
+    end
+  end
+
+  defp attr(attrs, key) when is_map(attrs) do
+    case Map.fetch(attrs, key) do
+      {:ok, value} -> value
+      :error -> Map.get(attrs, Atom.to_string(key))
+    end
+  end
+
+  defp positive_amount(value) do
+    with {:ok, amount} <- parse_decimal(value, Payment) do
+      if Decimal.compare(amount, 0) == :gt do
+        {:ok, amount}
+      else
+        {:error, invalid_for(Payment, :amount, "must be greater than zero")}
+      end
+    end
+  end
+
+  defp signed_amount(value) do
+    with {:ok, amount} <- parse_decimal(value, Adjustment) do
+      if Decimal.equal?(amount, 0) do
+        {:error, invalid_for(Adjustment, :amount, "must not be zero")}
+      else
+        {:ok, amount}
+      end
+    end
+  end
+
+  defp non_negative_amount(value) do
+    with {:ok, amount} <- parse_decimal(value, CashCount) do
+      if Decimal.negative?(amount) do
+        {:error, invalid_for(CashCount, :amount, "must not be negative")}
+      else
+        {:ok, amount}
+      end
+    end
+  end
+
+  defp non_negative_payment_amount(value) do
+    with {:ok, amount} <- parse_decimal(value, Payment) do
+      if Decimal.negative?(amount) do
+        {:error, invalid_for(Payment, :amount, "must not be negative")}
+      else
+        {:ok, amount}
+      end
+    end
+  end
+
+  defp parse_decimal(%Decimal{} = amount, _schema), do: {:ok, amount}
+
+  defp parse_decimal(amount, schema) when is_binary(amount) do
+    case Decimal.parse(String.trim(amount)) do
+      {decimal, ""} -> {:ok, decimal}
+      _ -> {:error, invalid_for(schema, :amount, "must be a number")}
+    end
+  end
+
+  defp parse_decimal(_amount, schema) do
+    {:error, invalid_for(schema, :amount, "must be a number")}
+  end
+
+  defp payment_method(value) do
+    method = string_value(value)
+
+    if method in ~w(cash bank_transfer) do
+      {:ok, method}
+    else
+      {:error, invalid_for(Payment, :method, "must be cash or bank transfer")}
+    end
+  end
+
+  defp present_reason(reason) when is_binary(reason) do
+    case String.trim(reason) do
+      "" -> {:error, invalid_for(Adjustment, :reason, "can't be blank")}
+      reason -> {:ok, reason}
+    end
+  end
+
+  defp present_reason(_reason) do
+    {:error, invalid_for(Adjustment, :reason, "can't be blank")}
+  end
+
+  defp date_or_today(nil, _schema, _field), do: {:ok, Clock.today()}
+  defp date_or_today(%Date{} = date, _schema, _field), do: {:ok, date}
+
+  defp date_or_today(value, schema, field) when is_binary(value) do
+    case Date.from_iso8601(value) do
+      {:ok, date} ->
+        {:ok, date}
+
+      {:error, _reason} when value == "" ->
+        {:ok, Clock.today()}
+
+      {:error, _reason} ->
+        {:error, invalid_for(schema, field, "must be a date")}
+    end
+  end
+
+  defp date_or_today(_value, schema, field) do
+    {:error, invalid_for(schema, field, "must be a date")}
+  end
+
+  defp string_value(nil), do: nil
+  defp string_value(value) when is_atom(value), do: Atom.to_string(value)
+  defp string_value(value) when is_binary(value), do: value
+  defp string_value(_value), do: nil
+
+  defp invalid_for(schema, field, message) do
+    %Ecto.Changeset{data: struct(schema), params: %{}, action: :insert}
+    |> Ecto.Changeset.add_error(field, message)
   end
 
   defp invalid_employee(sid) do

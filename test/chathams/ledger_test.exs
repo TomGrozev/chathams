@@ -7,9 +7,11 @@ defmodule Chathams.LedgerTest do
   import Chathams.DirectoryFixtures
   import Chathams.ScansFixtures
 
+  alias Blank.Audit
+  alias Blank.Audit.AuditLog
   alias Chathams.Accounts
   alias Chathams.Ledger
-  alias Chathams.Ledger.{Adjustment, CashPaidBoxRead, Flag, Payment, Purchase}
+  alias Chathams.Ledger.{CashPaidBoxRead, Flag, Payment, Purchase}
   alias Chathams.Scan.{BoxRead, CellRead, PageRead, RowRead}
   alias Chathams.Scans
 
@@ -692,8 +694,21 @@ defmodule Chathams.LedgerTest do
 
       assert {:ok, _posted} = Ledger.post_scan(scan)
 
-      adjustment!(other.sid, "2.00", ~D[2026-11-03])
-      payment!(other.sid, "3.00", ~D[2026-11-02])
+      {:ok, _adjustment} =
+        Ledger.record_adjustment(%{
+          staff_sid: other.sid,
+          amount: "2.00",
+          reason: "test",
+          entry_date: ~D[2026-11-03]
+        })
+
+      {:ok, _payment} =
+        Ledger.record_payment(%{
+          staff_sid: other.sid,
+          amount: "3.00",
+          method: "bank_transfer",
+          received_on: ~D[2026-11-02]
+        })
 
       balances = Ledger.balances()
       assert Decimal.equal?(balances[staff.sid], Decimal.new("6.00"))
@@ -762,6 +777,311 @@ defmodule Chathams.LedgerTest do
       assert Ledger.period_for(~D[2026-10-01]) ==
                %Chathams.Ledger.Period{from: nil, through: ~D[2026-10-01]}
     end
+  end
+
+  describe "record_payment/2" do
+    test "records a cash payment once and moves the balance" do
+      staff = staff_fixture()
+      actor = admin_context()
+
+      assert {:ok, payment} =
+               Ledger.record_payment(
+                 %{
+                   staff_sid: String.downcase(staff.sid),
+                   amount: "12.50",
+                   method: :cash,
+                   received_on: ~D[2026-11-02]
+                 },
+                 audit_context: actor
+               )
+
+      assert payment.staff_sid == staff.sid
+      assert payment.recorded_by_id == actor.user_id
+      assert payment.method == "cash"
+      assert payment.received_on == ~D[2026-11-02]
+      assert Decimal.equal?(payment.amount, Decimal.new("12.50"))
+
+      assert Enum.any?(Ledger.list_payments(), &(&1.id == payment.id))
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("-12.50"))
+
+      assert [log] = Audit.list_all(where: [action: "app.payment_recorded"])
+      assert log.user_id == actor.user_id
+      assert log.params["payment_id"] == payment.id
+      assert log.params["staff_sid"] == staff.sid
+      assert log.params["amount"] == "12.50"
+      assert log.params["method"] == "cash"
+    end
+
+    test "records a bank transfer and defaults the date to today" do
+      staff = staff_fixture()
+
+      assert {:ok, payment} =
+               Ledger.record_payment(%{
+                 staff_sid: staff.sid,
+                 amount: Decimal.new("5.00"),
+                 method: "bank_transfer"
+               })
+
+      assert payment.method == "bank_transfer"
+      assert payment.received_on == Chathams.Clock.today()
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("-5.00"))
+    end
+
+    test "refuses an unknown staff member, a bad method, or an empty amount" do
+      staff = staff_fixture()
+
+      assert {:error, %Ecto.Changeset{} = changeset} =
+               Ledger.record_payment(%{
+                 staff_sid: "NOPE999",
+                 amount: "5.00",
+                 method: "cash"
+               })
+
+      assert errors_on(changeset).staff_sid
+
+      assert {:error, %Ecto.Changeset{} = changeset} =
+               Ledger.record_payment(%{
+                 staff_sid: staff.sid,
+                 amount: "5.00",
+                 method: "cheque"
+               })
+
+      assert errors_on(changeset).method
+
+      assert {:error, %Ecto.Changeset{} = changeset} =
+               Ledger.record_payment(%{staff_sid: staff.sid, amount: "0.00", method: "cash"})
+
+      assert errors_on(changeset).amount
+      assert Ledger.list_payments() == []
+      assert Ledger.balances() == %{}
+    end
+  end
+
+  describe "record_adjustment/2" do
+    test "records a signed amount with a reason and moves the balance" do
+      staff = staff_fixture()
+      actor = admin_context()
+
+      assert {:ok, write_off} =
+               Ledger.record_adjustment(
+                 %{staff_sid: staff.sid, amount: "-8.00", reason: "Write off"},
+                 audit_context: actor
+               )
+
+      assert write_off.entry_date == Chathams.Clock.today()
+      assert write_off.entered_by_id == actor.user_id
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("-8.00"))
+
+      assert {:ok, _charge} =
+               Ledger.record_adjustment(%{
+                 staff_sid: staff.sid,
+                 amount: "3.00",
+                 reason: "Bought off sheet",
+                 entry_date: ~D[2026-11-01]
+               })
+
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("-5.00"))
+
+      assert [_, log] = Audit.list_all(where: [action: "app.adjustment_recorded"])
+      assert log.params["staff_sid"] == staff.sid
+      assert log.params["amount"] == "3.00"
+      assert log.params["reason"] == "Bought off sheet"
+    end
+
+    test "requires a reason and a non-zero amount" do
+      staff = staff_fixture()
+
+      assert {:error, %Ecto.Changeset{} = changeset} =
+               Ledger.record_adjustment(%{staff_sid: staff.sid, amount: "1.00", reason: "  "})
+
+      assert errors_on(changeset).reason
+
+      assert {:error, %Ecto.Changeset{} = changeset} =
+               Ledger.record_adjustment(%{staff_sid: staff.sid, amount: "0.00", reason: "typo"})
+
+      assert errors_on(changeset).amount
+      assert Ledger.balances() == %{}
+    end
+  end
+
+  describe "record_cash_count/2" do
+    test "records a count without changing a balance" do
+      staff = staff_fixture()
+      actor = admin_context()
+
+      assert {:ok, cash_count} =
+               Ledger.record_cash_count(%{amount: "120.00"}, audit_context: actor)
+
+      assert cash_count.counted_on == Chathams.Clock.today()
+      assert cash_count.counted_by_id == actor.user_id
+      assert Decimal.equal?(cash_count.amount, Decimal.new("120.00"))
+
+      assert Ledger.balances() == %{}
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("0.00"))
+
+      assert [log] = Audit.list_all(where: [action: "app.cash_count_recorded"])
+      assert log.params["cash_count_id"] == cash_count.id
+      assert log.params["amount"] == "120.00"
+    end
+
+    test "refuses a negative amount" do
+      assert {:error, %Ecto.Changeset{} = changeset} =
+               Ledger.record_cash_count(%{amount: "-1.00"})
+
+      assert errors_on(changeset).amount
+      assert Ledger.list_cash_counts() == []
+    end
+  end
+
+  describe "correct_purchase/5" do
+    test "edits a posted amount in place and records who, why, old and new" do
+      staff = staff_fixture()
+      actor = admin_context()
+      {posted, purchase} = posted_scan(staff, "10.00")
+
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("10.00"))
+
+      assert {:ok, corrected} =
+               Ledger.correct_purchase(posted, purchase, "7.50", "Late-found error",
+                 audit_context: actor
+               )
+
+      assert corrected.id == purchase.id
+      assert Decimal.equal?(corrected.amount, Decimal.new("7.50"))
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("7.50"))
+
+      assert {:ok, _corrected_again} =
+               Ledger.correct_purchase(posted, corrected, "8.00", "Second look",
+                 audit_context: actor
+               )
+
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("8.00"))
+
+      assert [first, log] = Audit.list_all(where: [action: "app.purchase_corrected"])
+      assert first.params["purchase_id"] == purchase.id
+      assert first.params["old_amount"] == "10.00"
+      assert first.params["new_amount"] == "7.50"
+      assert first.params["reason"] == "Late-found error"
+      assert first.user_id == actor.user_id
+
+      assert log.params["old_amount"] == "7.50"
+      assert log.params["new_amount"] == "8.00"
+    end
+
+    test "requires a reason and refuses a scan that is not posted" do
+      staff = staff_fixture()
+
+      reads = [
+        page(1, [printed_row(1, staff.sid, boxes: [price_box(1, "10.00")])])
+      ]
+
+      assert {:ok, in_review} = Ledger.ingest_scan(scan_with(reads))
+      purchase = Repo.one(Purchase)
+
+      assert {:error, :not_posted} =
+               Ledger.correct_purchase(in_review, purchase, "7.50", "Late-found error")
+
+      assert {:ok, posted} = Ledger.post_scan(in_review)
+
+      assert {:error, %Ecto.Changeset{} = changeset} =
+               Ledger.correct_purchase(posted, purchase, "7.50", "  ")
+
+      assert errors_on(changeset).reason
+
+      assert {:error, %Ecto.Changeset{} = changeset} =
+               Ledger.correct_purchase(posted, purchase, "-1.00", "Typo")
+
+      assert errors_on(changeset).amount
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("10.00"))
+    end
+  end
+
+  describe "correct_payment/5" do
+    test "edits a posted cash payment in place and records who, why, old and new" do
+      staff = staff_fixture()
+      actor = admin_context()
+
+      reads = [
+        page(1, [
+          printed_row(1, staff.sid, boxes: [price_box(1, "10.00"), cash_box(1, "4.00")])
+        ])
+      ]
+
+      scan = scan_with(reads)
+      {:ok, scan} = Ledger.ingest_scan(scan)
+      {:ok, posted} = Ledger.post_scan(scan)
+      payment = Repo.one(from p in Payment, where: p.staff_sid == ^staff.sid)
+
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("6.00"))
+      received_on = payment.received_on
+      row_id = payment.row_id
+
+      assert {:ok, corrected} =
+               Ledger.correct_payment(posted, payment, "6.00", "Misread cash box",
+                 audit_context: actor
+               )
+
+      assert corrected.id == payment.id
+      assert Decimal.equal?(corrected.amount, Decimal.new("6.00"))
+      assert corrected.received_on == received_on
+      assert corrected.row_id == row_id
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("4.00"))
+
+      assert [log] = Audit.list_all(where: [action: "app.payment_corrected"])
+      assert log.params["payment_id"] == payment.id
+      assert log.params["old_amount"] == "4.00"
+      assert log.params["new_amount"] == "6.00"
+      assert log.params["reason"] == "Misread cash box"
+      assert log.user_id == actor.user_id
+    end
+
+    test "requires a reason and rejects an unposted scan" do
+      staff = staff_fixture()
+      actor = admin_context()
+
+      reads = [
+        page(1, [
+          printed_row(1, staff.sid, boxes: [price_box(1, "10.00"), cash_box(1, "4.00")])
+        ])
+      ]
+
+      scan = scan_with(reads)
+      {:ok, scan} = Ledger.ingest_scan(scan)
+      {:ok, posted} = Ledger.post_scan(scan)
+      payment = Repo.one(from p in Payment, where: p.staff_sid == ^staff.sid)
+
+      assert {:error, %Ecto.Changeset{} = changeset} =
+               Ledger.correct_payment(posted, payment, "6.00", "  ", audit_context: actor)
+
+      assert errors_on(changeset).reason
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("6.00"))
+
+      other = scan_with(reads)
+      {:ok, other} = Ledger.ingest_scan(other)
+
+      assert {:error, :not_posted} =
+               Ledger.correct_payment(other, payment, "6.00", "Misread cash box",
+                 audit_context: actor
+               )
+    end
+  end
+
+  defp posted_scan(staff, amount) do
+    reads = [page(1, [printed_row(1, staff.sid, boxes: [price_box(1, amount)])])]
+    scan = scan_with(reads)
+    {:ok, scan} = Ledger.ingest_scan(scan)
+    {:ok, posted} = Ledger.post_scan(scan)
+    purchase = Repo.one(from p in Purchase, where: p.number == 1)
+    {posted, purchase}
+  end
+
+  defp admin_context do
+    email = "ledger-admin-#{System.unique_integer([:positive])}@example.com"
+
+    {:ok, user} =
+      Blank.Accounts.register_user(%{email: email, password: "Str0ng!Passw0rd"})
+
+    %AuditLog{user_id: user.id, actor_email: email, user_agent: "test"}
   end
 
   ## Page read helpers
@@ -847,29 +1167,5 @@ defmodule Chathams.LedgerTest do
       cuts: Keyword.get(opts, :cuts, []),
       crop: <<1, 2, 3>>
     }
-  end
-
-  ## Record setup for parts no ledger function writes yet
-
-  defp adjustment!(staff_sid, amount, entry_date) do
-    %Adjustment{}
-    |> Adjustment.changeset(%{
-      staff_sid: staff_sid,
-      amount: Decimal.new(amount),
-      reason: "test",
-      entry_date: entry_date
-    })
-    |> Repo.insert!()
-  end
-
-  defp payment!(staff_sid, amount, received_on) do
-    %Payment{}
-    |> Payment.changeset(%{
-      staff_sid: staff_sid,
-      amount: Decimal.new(amount),
-      method: "bank_transfer",
-      received_on: received_on
-    })
-    |> Repo.insert!()
   end
 end

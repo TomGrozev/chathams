@@ -12,6 +12,20 @@ defmodule Chathams.Ledger.Adjustment do
 
   alias Chathams.Accounts.Staff
 
+  @derive {
+    Blank.Schema,
+    fields: [
+      staff: [display_field: :full_name],
+      staff_sid: [label: "Staff SID"],
+      amount: [label: "Signed amount"],
+      reason: [label: "Reason"],
+      entry_date: [label: "Entry date"],
+      entered_by: [display_field: :email]
+    ],
+    identity_field: nil,
+    order_field: nil
+  }
+
   @type t :: %__MODULE__{
           id: integer() | nil,
           staff_sid: String.t() | nil,

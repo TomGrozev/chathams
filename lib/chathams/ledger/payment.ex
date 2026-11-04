@@ -18,6 +18,20 @@ defmodule Chathams.Ledger.Payment do
   alias Chathams.Accounts.Staff
   alias Chathams.Ledger.Row
 
+  @derive {
+    Blank.Schema,
+    fields: [
+      staff: [display_field: :full_name],
+      staff_sid: [label: "Staff SID"],
+      amount: [label: "Amount"],
+      method: [label: "Method"],
+      received_on: [label: "Received on"],
+      recorded_by: [display_field: :email]
+    ],
+    identity_field: nil,
+    order_field: nil
+  }
+
   @type method :: :cash | :bank_transfer
 
   @type t :: %__MODULE__{

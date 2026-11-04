@@ -11,6 +11,7 @@ defmodule ChathamsWeb.Admin.ScanLive do
   use Blank.Web, :live_view
   use Blank.Authorization, :scan
 
+  alias Chathams.Ledger
   alias Chathams.Scans
 
   on_mount {__MODULE__, :active_link}
@@ -280,6 +281,16 @@ defmodule ChathamsWeb.Admin.ScanLive do
           >
             Delete
           </button>
+        </div>
+
+        <div :if={Ledger.posted?(@scan)} class="mt-4">
+          <.link
+            navigate={Path.join(@path_prefix, "/scans/#{@scan.id}/corrections")}
+            id="scan-corrections"
+            class="link font-semibold"
+          >
+            Correct a posted amount
+          </.link>
         </div>
 
         <div :if={@scan.status == "in_review"} class="mt-4 text-sm">

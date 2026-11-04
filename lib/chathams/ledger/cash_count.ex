@@ -10,6 +10,17 @@ defmodule Chathams.Ledger.CashCount do
   use Ecto.Schema
   import Ecto.Changeset
 
+  @derive {
+    Blank.Schema,
+    fields: [
+      counted_on: [label: "Counted on"],
+      amount: [label: "Amount"],
+      counted_by: [display_field: :email]
+    ],
+    identity_field: nil,
+    order_field: nil
+  }
+
   @type t :: %__MODULE__{
           id: integer() | nil,
           counted_on: Date.t() | nil,
