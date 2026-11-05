@@ -26,11 +26,12 @@ defmodule Chathams.Repo.Migrations.CreatePaymentClaims do
     create index(:payments, [:payment_claim_id])
 
     # The ledger migration creates the column before this table exists, so the
-    # reference is added here rather than inline with the column.
+    # reference is added here rather than inline with the column. The column is
+    # bigint because `payment_claims.id` is a bigserial.
     alter table(:payments) do
       modify :payment_claim_id,
-             references(:payment_claims, type: :integer, on_delete: :restrict),
-             from: :integer
+             references(:payment_claims, type: :bigint, on_delete: :restrict),
+             from: :bigint
     end
 
     create constraint(:payment_claims, :status_values,

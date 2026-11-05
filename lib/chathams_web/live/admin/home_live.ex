@@ -65,7 +65,7 @@ defmodule ChathamsWeb.Admin.HomeLive do
         <h2 class="text-lg font-semibold">Reports</h2>
         <nav class="flex flex-wrap gap-2" aria-label="Reports">
           <.link
-            :for={{report, label} <- reports()}
+            :for={{report, label} <- Reports.reports()}
             id={"home-report-#{report}"}
             navigate={report_path(@path_prefix, report)}
             class="btn btn-sm"
@@ -103,15 +103,6 @@ defmodule ChathamsWeb.Admin.HomeLive do
   @impl Phoenix.LiveView
   def mount(_params, _session, socket) do
     {:ok, assign(socket, :summary, Reports.home())}
-  end
-
-  defp reports do
-    [
-      {"balances", "Balances"},
-      {"collections", "Collections"},
-      {"payments", "Payments"},
-      {"adjustments", "Adjustments"}
-    ]
   end
 
   defp report_path(prefix, report), do: Path.join(prefix, "/reports/#{report}")

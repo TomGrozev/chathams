@@ -102,7 +102,7 @@ defmodule Chathams.Repo.Migrations.CreateLedger do
       add :received_on, :date, null: false
       add :recorded_by_id, references(:blank_users, on_delete: :nilify_all)
       add :row_id, references(:scan_rows, on_delete: :nilify_all)
-      add :payment_claim_id, :integer
+      add :payment_claim_id, :bigint
 
       timestamps(type: :utc_datetime)
     end

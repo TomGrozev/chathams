@@ -20,6 +20,16 @@ config :blank,
   repo: Chathams.Repo,
   use_local_timezone: true
 
+# Blank owns sign-in and the admin gate. `roles` makes Blank accept the admin
+# role; `policy_module` decides who passes the gate, since Blank's default
+# policy denies everyone but a system admin. See
+# `Chathams.Authorization.Policy`.
+config :blank,
+  authorization: [
+    roles: [:admin],
+    policy_module: Chathams.Authorization.Policy
+  ]
+
 # Scan files. Deploy config in config/runtime.exs swaps in S3; the local disk
 # adapter is the default and writes under the mounted volume.
 config :chathams, Chathams.Storage,

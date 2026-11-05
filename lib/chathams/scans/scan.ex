@@ -77,10 +77,6 @@ defmodule Chathams.Scans.Scan do
     |> unique_constraint(:file_sha256)
   end
 
-  @doc "Every status a scan can hold."
-  @spec statuses() :: [String.t()]
-  def statuses, do: @statuses
-
   @doc "True when a scan has not been posted, so an admin may delete it."
   @spec unposted?(t()) :: boolean()
   def unposted?(%__MODULE__{status: status}), do: status in @unposted_statuses

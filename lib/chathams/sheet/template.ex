@@ -72,10 +72,6 @@ defmodule Chathams.Sheet.Template do
   @spec cash_paid_box_count() :: pos_integer()
   def cash_paid_box_count, do: @cash_paid_boxes
 
-  @doc "The number of sid cells on a blank row."
-  @spec sid_cell_count() :: pos_integer()
-  def sid_cell_count, do: @sid_cells
-
   @doc "The ArUco 4x4 data bits for marker ids 0 to 3."
   @spec marker_bits(0..3) :: [String.t()]
   def marker_bits(id), do: Map.fetch!(@aruco_bits, id)

@@ -310,6 +310,27 @@ defmodule ChathamsWeb.Admin.ReportsAndHomeLiveTest do
     end
   end
 
+  describe "access" do
+    test "a Blank admin role opens the admin pages" do
+      {:ok, conn, _user} = log_in_with_roles(build_conn(), [:admin])
+
+      assert {:ok, view, _html} = live(conn, "/admin/home")
+      assert has_element?(view, "#total-owed")
+    end
+
+    test "a member cannot open the admin home" do
+      {:ok, conn, _user} = log_in_with_roles(build_conn(), [:member])
+
+      assert {:error, {:redirect, %{to: "/"}}} = live(conn, "/admin/home")
+    end
+
+    test "an admin role does not make a person staff" do
+      {:ok, conn, _user} = log_in_with_roles(build_conn(), [:admin])
+
+      assert {:error, {:redirect, %{to: "/not-staff"}}} = live(conn, "/")
+    end
+  end
+
   describe "the staff statement" do
     test "the admin sees one staff member's collections and running balance", %{conn: conn} do
       staff = staff_fixture(%{first_name: "Stat", last_name: "Ment"})
@@ -402,15 +423,17 @@ defmodule ChathamsWeb.Admin.ReportsAndHomeLiveTest do
     })
   end
 
-  defp log_in_admin(conn) do
-    email = "admin-#{System.unique_integer([:positive])}@example.com"
+  defp log_in_admin(conn), do: log_in_with_roles(conn, [:system_admin])
+
+  defp log_in_with_roles(conn, roles) do
+    email = "person-#{System.unique_integer([:positive])}@example.com"
 
     {:ok, user} =
       Blank.Accounts.register_user(%{email: email, password: "Str0ng!Passw0rd"})
 
     {:ok, user} =
       user
-      |> Ecto.Changeset.change(roles: [:system_admin])
+      |> Ecto.Changeset.change(roles: roles)
       |> Repo.update()
 
     token = Blank.Accounts.generate_user_session_token(user)
