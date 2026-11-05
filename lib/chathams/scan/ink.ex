@@ -59,15 +59,19 @@ defmodule Chathams.Scan.Ink do
           |> components(width)
           |> Enum.map(&measure(&1, mask, width))
           |> Enum.reject(&(&1.area_px < 8 or &1.touches_edge?))
-          |> then(fn components ->
-            tallest = components |> Enum.map(& &1.height_px) |> Enum.max(fn -> 0 end)
-            Enum.map(components, &Map.put(&1, :decimal_point?, decimal?(&1, tallest)))
-          end)
+          |> mark_decimal_points()
           |> Enum.sort_by(&{&1.x_px, &1.y_px})
           |> Enum.map(&Map.delete(&1, :touches_edge?))
 
         %__MODULE__{empty?: components == [], components: components}
     end
+  end
+
+  # The tallest component of the read is the glyph height the decimal rule
+  # compares against.
+  defp mark_decimal_points(components) do
+    tallest = components |> Enum.map(& &1.height_px) |> Enum.max(fn -> 0 end)
+    Enum.map(components, &Map.put(&1, :decimal_point?, decimal?(&1, tallest)))
   end
 
   defp crop_pixels(crop) do
@@ -102,23 +106,33 @@ defmodule Chathams.Scan.Ink do
     prefix_sum = sums |> Enum.reverse() |> Enum.scan(&+/2) |> List.to_tuple()
 
     {best_threshold, _best_variance} =
-      Enum.reduce(0..254, {nil, -1.0}, fn threshold, {best, best_variance} ->
-        background = elem(prefix_count, threshold)
-        foreground = total - background
-
-        if background == 0 or foreground == 0 do
-          {best, best_variance}
-        else
-          sum_background = elem(prefix_sum, threshold)
-          mean_background = sum_background / background
-          mean_foreground = (elem(prefix_sum, 255) - sum_background) / foreground
-          variance = background * foreground * (mean_background - mean_foreground) ** 2
-
-          if variance > best_variance, do: {threshold, variance}, else: {best, best_variance}
-        end
+      Enum.reduce(0..254, {nil, -1.0}, fn threshold, best ->
+        otsu_step(threshold, best, prefix_count, prefix_sum, total)
       end)
 
     best_threshold
+  end
+
+  # A threshold with an empty side cannot split the histogram, so the best
+  # threshold so far stands.
+  defp otsu_step(threshold, {best, best_variance}, prefix_count, prefix_sum, total) do
+    background = elem(prefix_count, threshold)
+    foreground = total - background
+
+    if background == 0 or foreground == 0 do
+      {best, best_variance}
+    else
+      variance = between_group_variance(threshold, background, foreground, prefix_sum)
+
+      if variance > best_variance, do: {threshold, variance}, else: {best, best_variance}
+    end
+  end
+
+  defp between_group_variance(threshold, background, foreground, prefix_sum) do
+    sum_background = elem(prefix_sum, threshold)
+    mean_background = sum_background / background
+    mean_foreground = (elem(prefix_sum, 255) - sum_background) / foreground
+    background * foreground * (mean_background - mean_foreground) ** 2
   end
 
   defp components(mask, width) do
@@ -153,31 +167,35 @@ defmodule Chathams.Scan.Ink do
       {{:value, index}, rest} ->
         r = div(index, width)
         c = rem(index, width)
-
-        neighbours =
-          for dr <- -1..1, dc <- -1..1, {dr, dc} != {0, 0}, reduce: [] do
-            acc ->
-              nr = r + dr
-              nc = c + dc
-
-              if nr in 0..(height - 1) and nc in 0..(width - 1) do
-                [nr * width + nc | acc]
-              else
-                acc
-              end
-          end
-
-        {rest, seen} =
-          Enum.reduce(neighbours, {rest, seen}, fn neighbour, {queue, seen} ->
-            if elem(mask, neighbour) and not MapSet.member?(seen, neighbour) do
-              {:queue.in(neighbour, queue), MapSet.put(seen, neighbour)}
-            else
-              {queue, seen}
-            end
-          end)
-
+        neighbours = neighbours(r, c, width, height)
+        {rest, seen} = enqueue_neighbours(neighbours, rest, seen, mask)
         do_flood(rest, mask, seen, width, height, [index | acc])
     end
+  end
+
+  # The 8 neighbours of a pixel, as flat mask indexes, inside the crop.
+  defp neighbours(r, c, width, height) do
+    for dr <- -1..1, dc <- -1..1, {dr, dc} != {0, 0}, reduce: [] do
+      acc ->
+        nr = r + dr
+        nc = c + dc
+
+        if nr in 0..(height - 1) and nc in 0..(width - 1) do
+          [nr * width + nc | acc]
+        else
+          acc
+        end
+    end
+  end
+
+  defp enqueue_neighbours(neighbours, queue, seen, mask) do
+    Enum.reduce(neighbours, {queue, seen}, fn neighbour, {queue, seen} ->
+      if elem(mask, neighbour) and not MapSet.member?(seen, neighbour) do
+        {:queue.in(neighbour, queue), MapSet.put(seen, neighbour)}
+      else
+        {queue, seen}
+      end
+    end)
   end
 
   defp measure(pixels, mask, width) do

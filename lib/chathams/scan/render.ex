@@ -77,6 +77,8 @@ defmodule Chathams.Scan.Render do
   # old Evision route fails because a three-dimensional Evision matrix reports
   # one channel to OpenCV. Nx image tensors are laid out width, height, band,
   # so the reshape is not the byte order it looks like.
+  @spec encode_greyscale(rgba :: binary(), width :: pos_integer(), height :: pos_integer()) ::
+          {:ok, binary()} | {:error, term()}
   def encode_greyscale(rgba, width, height) when is_binary(rgba) do
     {grey, _alpha} =
       rgba

@@ -174,21 +174,28 @@ defmodule Chathams.Scan.Cuts do
     pieces
     |> Enum.group_by(fn {{head, _reference, _span}, _image} -> head end)
     |> Enum.reduce(%{}, fn {head, entries}, acc ->
-      images = Enum.map(entries, fn {_reference, image} -> Cnn.preprocess(image) end)
-      probabilities = Cnn.probabilities(head, Nx.stack(images))
-      classes = Cnn.classes(head)
-      rows = batch_rows(probabilities)
-
-      entries
-      |> Enum.map(fn {reference, _image} -> reference end)
-      |> Enum.zip(rows)
-      |> Enum.reduce(acc, fn {reference, row}, acc ->
-        {probability, index} =
-          row |> Enum.with_index() |> Enum.max_by(fn {value, _index} -> value end)
-
-        Map.put(acc, reference, {Enum.at(classes, index), probability})
-      end)
+      Map.merge(acc, predict_head(head, entries))
     end)
+  end
+
+  defp predict_head(head, entries) do
+    images = Enum.map(entries, fn {_reference, image} -> Cnn.preprocess(image) end)
+    probabilities = Cnn.probabilities(head, Nx.stack(images))
+    classes = Cnn.classes(head)
+    rows = batch_rows(probabilities)
+
+    entries
+    |> Enum.map(fn {reference, _image} -> reference end)
+    |> Enum.zip(rows)
+    |> Map.new(fn {reference, row} -> {reference, best_prediction(row, classes)} end)
+  end
+
+  # The most likely class of one probability row, with its probability.
+  defp best_prediction(row, classes) do
+    {probability, index} =
+      row |> Enum.with_index() |> Enum.max_by(fn {value, _index} -> value end)
+
+    {Enum.at(classes, index), probability}
   end
 
   defp piece_image(component, {start, finish}) do

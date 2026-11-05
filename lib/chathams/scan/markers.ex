@@ -13,6 +13,8 @@ defmodule Chathams.Scan.Markers do
   """
 
   alias Chathams.Scan.PageRead
+  alias Evision.ArUco.ArucoDetector
+  alias Evision.ArUco.DetectorParameters
 
   @doc """
   Finds the markers of `image`, using the marker rectangles of `template`.
@@ -25,12 +27,12 @@ defmodule Chathams.Scan.Markers do
   def locate(image, template) when is_binary(image) do
     mat = decode(image)
     dictionary = Evision.ArUco.getPredefinedDictionary(Evision.Constant.cv_DICT_4X4_50())
-    params = Evision.ArUco.DetectorParameters.detectorParameters()
+    params = DetectorParameters.detectorParameters()
 
     detector =
-      Evision.ArUco.ArucoDetector.arucoDetector(dictionary: dictionary, detectorParams: params)
+      ArucoDetector.arucoDetector(dictionary: dictionary, detectorParams: params)
 
-    {corners, ids, _rejected} = Evision.ArUco.ArucoDetector.detectMarkers(detector, mat)
+    {corners, ids, _rejected} = ArucoDetector.detectMarkers(detector, mat)
 
     ids =
       case ids do

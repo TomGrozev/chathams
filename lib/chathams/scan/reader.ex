@@ -28,8 +28,8 @@ defmodule Chathams.Scan.Reader do
   """
 
   alias Chathams.Scan.{
-    BoxRead,
     Boxes,
+    BoxRead,
     CellRead,
     Cuts,
     Ink,
@@ -96,21 +96,8 @@ defmodule Chathams.Scan.Reader do
         box_cuts = Enum.filter(cuts, &(&1.kind != :sid_cell))
         cell_cuts = if kind == :blank, do: Enum.filter(cuts, &(&1.kind == :sid_cell)), else: []
 
-        boxes =
-          Enum.map(box_cuts, fn cut ->
-            if ink?(pixels, cut) do
-              crop = crop(page_image, cut, width, height)
-              {cut, crop, Ink.read(crop)}
-            else
-              {cut, nil, %Ink{}}
-            end
-          end)
-
-        cells =
-          Enum.map(cell_cuts, fn cut ->
-            crop = crop(page_image, cut, width, height)
-            {cut, crop, if(ink?(pixels, cut), do: Ink.read(crop), else: %Ink{})}
-          end)
+        boxes = Enum.map(box_cuts, &read_box_cut(page_image, pixels, &1, width, height))
+        cells = Enum.map(cell_cuts, &read_cell_cut(page_image, pixels, &1, width, height))
 
         qr = if kind == :printed, do: Qr.read(image, template, row), else: :unreadable
 
@@ -138,6 +125,22 @@ defmodule Chathams.Scan.Reader do
       markers: markers,
       rows: Enum.map(plans, &row_read(&1, template))
     }
+  end
+
+  # A box cut gets no crop when it holds no ink, so the blank box stays cheap
+  # to read.
+  defp read_box_cut(page_image, pixels, cut, width, height) do
+    if ink?(pixels, cut) do
+      crop = crop(page_image, cut, width, height)
+      {cut, crop, Ink.read(crop)}
+    else
+      {cut, nil, %Ink{}}
+    end
+  end
+
+  defp read_cell_cut(page_image, pixels, cut, width, height) do
+    crop = crop(page_image, cut, width, height)
+    {cut, crop, if(ink?(pixels, cut), do: Ink.read(crop), else: %Ink{})}
   end
 
   # Walks the flat result list back onto the boxes and cells that produced it,
@@ -169,7 +172,7 @@ defmodule Chathams.Scan.Reader do
     {sid, sid_source} =
       case plan.kind do
         :printed -> {printed_sid(plan.qr), :qr_code}
-        :blank -> {cells |> Enum.map(&(&1.char || "?")) |> Enum.join(), :sid_cells}
+        :blank -> {Enum.map_join(cells, "", &(&1.char || "?")), :sid_cells}
       end
 
     %RowRead{
