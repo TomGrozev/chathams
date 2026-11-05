@@ -8,13 +8,31 @@ defmodule ChathamsWeb.Admin.ScanLiveTest do
   import Phoenix.LiveViewTest
   import Chathams.ScansFixtures
 
+  alias Chathams.Clock
   alias Chathams.Scans
   alias Chathams.Scans.ReadWorker
   alias Chathams.Storage
 
   setup %{conn: conn} do
+    previous = Application.get_env(:chathams, Clock)
+
+    on_exit(fn ->
+      case previous do
+        nil -> Application.delete_env(:chathams, Clock)
+        value -> Application.put_env(:chathams, Clock, value)
+      end
+    end)
+
     {:ok, conn, user} = log_in_admin(conn)
     {:ok, conn: conn, user: user}
+  end
+
+  test "defaults the collection date to the clock's today", %{conn: conn} do
+    Application.put_env(:chathams, Clock, today: ~D[2030-01-15])
+
+    {:ok, view, _html} = live(conn, "/admin/scans")
+
+    assert has_element?(view, "input#scan-collected-on[value='2030-01-15']")
   end
 
   test "uploads a PDF and shows the scan reading", %{conn: conn} do

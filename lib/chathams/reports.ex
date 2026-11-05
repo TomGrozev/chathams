@@ -111,13 +111,14 @@ defmodule Chathams.Reports do
   highest first.
 
   `as_of` is inclusive; nil means everything to date. Inactive staff stay in
-  the report and are marked, and they are marked above the limit like anyone
-  else. The home page counts only active staff over the limit, because a
-  reminder only goes to active staff.
+  the report and are marked, but never as above the limit: `Chathams.Reminders.above_limit?/4`
+  judges the balance less pending claims, and only active staff can be above
+  the limit, so the home page's count matches the rows marked here.
   """
   @spec balances(Date.t() | nil) :: [balance_row()]
   def balances(as_of \\ nil) do
     balances = Ledger.balances(as_of)
+    pending = Claims.pending_totals()
     limit = Settings.get(:reminder_limit)
 
     Accounts.list_staff()
@@ -131,7 +132,13 @@ defmodule Chathams.Reports do
               staff: staff,
               balance: balance,
               active: active,
-              above_limit: Decimal.compare(balance, limit) == :gt
+              above_limit:
+                Reminders.above_limit?(
+                  staff,
+                  balance,
+                  Map.get(pending, staff.sid, zero()),
+                  limit
+                )
             }
           ]
 
@@ -285,6 +292,7 @@ defmodule Chathams.Reports do
   @spec home() :: home()
   def home do
     balances = Ledger.balances()
+    pending = Claims.pending_totals()
     limit = Settings.get(:reminder_limit)
 
     %{
@@ -295,8 +303,12 @@ defmodule Chathams.Reports do
         |> Enum.reduce(zero(), &Decimal.add/2),
       above_limit:
         Enum.count(Accounts.list_staff(), fn staff ->
-          is_nil(staff.deactivated_at) and
-            Decimal.compare(Map.get(balances, staff.sid, zero()), limit) == :gt
+          Reminders.above_limit?(
+            staff,
+            Map.get(balances, staff.sid, zero()),
+            Map.get(pending, staff.sid, zero()),
+            limit
+          )
         end),
       scans_in_review: Scans.count_in_review(),
       pending_claims: Claims.count_pending()

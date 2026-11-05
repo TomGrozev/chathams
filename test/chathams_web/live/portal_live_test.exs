@@ -13,6 +13,7 @@ defmodule ChathamsWeb.PortalLiveTest do
   alias Chathams.Claims
   alias Chathams.Ledger
   alias Chathams.Products
+  alias Chathams.Reminders.Email
   alias Chathams.Settings
 
   setup do
@@ -95,9 +96,32 @@ defmodule ChathamsWeb.PortalLiveTest do
 
       {:ok, view, html} = live(log_in(conn, identity: staff.sid), ~p"/")
 
-      assert has_element?(view, "#balance-label", "Your credit")
-      assert has_element?(view, "#balance", "$2.00")
+      assert has_element?(view, "#balance-label", "Your balance")
+      assert has_element?(view, "#balance", "Credit $2.00")
       refute html =~ "-$2.00"
+    end
+
+    test "writes the reminder email's money the same way the balance page does", %{conn: conn} do
+      staff = staff_fixture(%{first_name: "Ada", email: "ada@example.com"})
+      posted_scan(staff, "12.4", %{collected_on: ~D[2026-11-01]})
+      balance = Ledger.balance(staff)
+
+      email =
+        Email.reminder(%{
+          staff: staff,
+          level: :normal,
+          text: "Your Chathams balance is above the reminder limit.",
+          balance: balance,
+          last_collection_total: balance,
+          claims: [],
+          bank_details: "Pay by bank transfer.",
+          portal_url: "http://localhost/"
+        })
+
+      {:ok, view, _html} = live(log_in(conn, identity: staff.sid), ~p"/")
+
+      assert email.text_body =~ "Balance: $12.40"
+      assert has_element?(view, "#balance", "$12.40")
     end
   end
 

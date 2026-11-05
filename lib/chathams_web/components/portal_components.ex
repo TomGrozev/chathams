@@ -8,7 +8,7 @@ defmodule ChathamsWeb.PortalComponents do
   """
   use Phoenix.Component
 
-  alias ChathamsWeb.Money
+  alias Chathams.Money
 
   @doc """
   Formats an amount as dollars with two places, without a sign.
@@ -101,6 +101,8 @@ defmodule ChathamsWeb.PortalComponents do
 
   @doc """
   Renders an amount as the page's display figure, the dollar sign set small.
+
+  A credit reads "Credit $2.00" in the same text every other surface uses.
   """
   attr :amount, Decimal, required: true, doc: "the amount, shown without a sign"
   attr :class, :any, default: nil, doc: "classes added to the figure's own"
@@ -111,7 +113,15 @@ defmodule ChathamsWeb.PortalComponents do
     assigns = assign(assigns, :digits, String.trim_leading(money(assigns.amount), "$"))
 
     ~H"""
-    <p class={["pt-display", @class]} {@rest}><span class="pt-display-sign">$</span>{@digits}</p>
+    <p class={["pt-display", @class]} {@rest}>
+      <span
+        :if={credit?(@amount)}
+        class="mr-[0.12em] align-[0.55em] text-[0.32em] font-semibold"
+      >
+        Credit
+      </span>
+      <span class="pt-display-sign">$</span>{@digits}
+    </p>
     """
   end
 

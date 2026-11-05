@@ -53,7 +53,19 @@ defmodule Chathams.ReportsTest do
       assert high_row.active
       assert high_row.above_limit
       refute inactive_row.active
-      assert inactive_row.above_limit
+      refute inactive_row.above_limit
+    end
+
+    test "judges the limit on the balance less pending claims" do
+      reminder_limit("9.00")
+      staff = staff_fixture()
+
+      posted_scan(staff, "20.00")
+      _pending = claim_fixture(staff, %{amount: "15.00"})
+
+      assert [row] = Reports.balances(~D[2026-11-05])
+      assert Decimal.equal?(row.balance, Decimal.new("20.00"))
+      refute row.above_limit
     end
 
     test "is as of the end of the chosen date" do

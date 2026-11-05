@@ -12,10 +12,11 @@ defmodule ChathamsWeb.Admin.ReportLive do
   use Blank.Web, :live_view
   use Blank.Authorization, :report
 
+  alias Chathams.Clock
+  alias Chathams.Money
   alias Chathams.Reports
   alias ChathamsWeb.Admin.ReportQuery
   alias ChathamsWeb.Admin.ReportTable
-  alias ChathamsWeb.Money
 
   on_mount {__MODULE__, :active_link}
 
@@ -164,7 +165,7 @@ defmodule ChathamsWeb.Admin.ReportLive do
   end
 
   defp assign_report(socket, "balances", params) do
-    filters = %{"as_of" => params["as_of"] || Date.to_iso8601(Date.utc_today())}
+    filters = %{"as_of" => params["as_of"] || Date.to_iso8601(Clock.today())}
     rows = Reports.balances(ReportQuery.parse_date(filters["as_of"]))
 
     assign(socket,
@@ -270,7 +271,7 @@ defmodule ChathamsWeb.Admin.ReportLive do
     if query == "", do: path, else: path <> "?" <> query
   end
 
-  defp empty_filters("balances"), do: %{"as_of" => Date.to_iso8601(Date.utc_today())}
+  defp empty_filters("balances"), do: %{"as_of" => Date.to_iso8601(Clock.today())}
   defp empty_filters(_report), do: %{}
 
   defp assign_form(%{assigns: %{filters: filters}} = socket) do

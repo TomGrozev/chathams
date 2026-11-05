@@ -1,9 +1,11 @@
-defmodule ChathamsWeb.Money do
+defmodule Chathams.Money do
   @moduledoc """
   How the app writes money.
 
   An amount carries no sign in its text. A balance below zero is a credit and
   reads "Credit $2.00", never "-$2.00", so a credit never looks like a debt.
+  The context owns these rules so the email, the printed poster and every page
+  write the same digits.
   """
 
   @doc """
@@ -11,8 +13,11 @@ defmodule ChathamsWeb.Money do
 
   ## Examples
 
-      iex> ChathamsWeb.Money.format(Decimal.new("2.5"))
+      iex> Chathams.Money.format(Decimal.new("2.5"))
       "$2.50"
+
+      iex> Chathams.Money.format(Decimal.new("12"))
+      "$12.00"
   """
   @spec format(Decimal.t()) :: String.t()
   def format(%Decimal{} = amount) do

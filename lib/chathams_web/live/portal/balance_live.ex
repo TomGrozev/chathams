@@ -16,7 +16,7 @@ defmodule ChathamsWeb.Portal.BalanceLive do
       <p class="pt-greeting pt-rise">Hello {@current_staff.first_name}.</p>
 
       <section id="balance-summary" class="pt-hero pt-rise" aria-labelledby="balance-label">
-        <h1 id="balance-label" class="pt-hero-label">{balance_label(@balance)}</h1>
+        <h1 id="balance-label" class="pt-hero-label">Your balance</h1>
         <.display_amount id="balance" amount={@balance} class={credit?(@balance) && "is-credit"} />
         <p :if={credit?(@balance)} class="pt-small">Your next purchases come off this credit.</p>
       </section>
@@ -65,10 +65,6 @@ defmodule ChathamsWeb.Portal.BalanceLive do
        latest: latest,
        brought_forward: brought_forward
      )}
-  end
-
-  defp balance_label(balance) do
-    if credit?(balance), do: "Your credit", else: "Your balance"
   end
 
   defp date(date), do: Calendar.strftime(date, "%-d %B %Y")

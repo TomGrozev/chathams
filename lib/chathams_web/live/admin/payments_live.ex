@@ -12,6 +12,7 @@ defmodule ChathamsWeb.Admin.PaymentsLive do
   alias Chathams.Claims
   alias Chathams.Ledger
   alias Chathams.Ledger.Payment
+  alias Chathams.Money
 
   use Blank.AdminPage,
     schema: Payment,
@@ -44,7 +45,10 @@ defmodule ChathamsWeb.Admin.PaymentsLive do
         class="card bg-base-200 p-4 flex flex-col gap-2"
       >
         <p>
-          A claim of {claim.amount} paid on {Calendar.strftime(claim.paid_on, "%-d %B %Y")}
+          A claim of {Money.format(claim.amount)} paid on {Calendar.strftime(
+            claim.paid_on,
+            "%-d %B %Y"
+          )}
           <span :if={claim.note}>: {claim.note}</span>
         </p>
         <.button phx-click="confirm_claim" phx-value-claim-id={claim.id} variant="primary">

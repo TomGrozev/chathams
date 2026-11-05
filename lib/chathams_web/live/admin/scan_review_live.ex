@@ -15,6 +15,7 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
   alias Chathams.Clock
   alias Chathams.Ledger
   alias Chathams.Ledger.{CashPaidBoxRead, Flag, Purchase}
+  alias Chathams.Money
   alias Chathams.Scans
   alias Chathams.Settings
   alias Chathams.Sheet.Template
@@ -376,7 +377,9 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
             >
               <span class="font-semibold">{if @open?, do: "Will post", else: "Posted"}</span>
               <span id="will-post-line" class="ml-auto">
-                <b>{purchase_count(@will_post.purchases)}</b>, ${@will_post.purchase_total}
+                <b>{purchase_count(@will_post.purchases)}</b>, {Money.format(
+                  @will_post.purchase_total
+                )}
               </span>
               <.icon
                 name="hero-chevron-down-mini"
@@ -386,9 +389,9 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
             <div :if={@will_post_open} id="will-post-detail" class="space-y-3">
               <dl class="rv-totals">
                 <dt>Purchases</dt>
-                <dd>{@will_post.purchases}, ${@will_post.purchase_total}</dd>
+                <dd>{@will_post.purchases}, {Money.format(@will_post.purchase_total)}</dd>
                 <dt>Cash payments</dt>
-                <dd>{@will_post.cash_payments}, ${@will_post.cash_total}</dd>
+                <dd>{@will_post.cash_payments}, {Money.format(@will_post.cash_total)}</dd>
                 <dt>Staff whose balances change</dt>
                 <dd>{@will_post.staff}</dd>
                 <dt>Excluded pages</dt>
@@ -424,9 +427,9 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
         <div class="w-96 rounded-xl bg-base-100 p-6 space-y-3">
           <h2 class="text-lg font-semibold">Post this scan?</h2>
           <p>
-            This posts: {purchase_count(@will_post.purchases)}, ${@will_post.purchase_total}; {cash_payment_count(
-              @will_post.cash_payments
-            )}; balances change for {@will_post.staff} staff.
+            This posts: {purchase_count(@will_post.purchases)}, {Money.format(
+              @will_post.purchase_total
+            )}; {cash_payment_count(@will_post.cash_payments)}; balances change for {@will_post.staff} staff.
           </p>
           <ul :if={@blockers != []} id="post-blockers" class="text-error text-sm">
             <li :for={blocker <- @blockers}>{blocker_text(blocker)}</li>

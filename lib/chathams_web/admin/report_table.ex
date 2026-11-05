@@ -6,7 +6,7 @@ defmodule ChathamsWeb.Admin.ReportTable do
   # order are defined once, here. A cell is text, or a map with `:text` and an
   # optional `:href` for the page; the CSV always takes the text.
 
-  alias ChathamsWeb.Money
+  alias Chathams.Money
 
   @type cell :: String.t() | %{text: String.t(), href: String.t() | nil}
   @type row :: %{cells: [cell()], tone: nil | :warn}

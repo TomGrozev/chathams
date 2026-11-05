@@ -13,7 +13,7 @@ defmodule ChathamsWeb.StatementComponents do
     only: [balance_text: 1, collection_sum: 1, money: 1, with_brought_forward: 1]
 
   alias Chathams.Ledger.{Adjustment, Payment}
-  alias ChathamsWeb.Money
+  alias Chathams.Money
 
   @doc """
   Renders a staff statement.

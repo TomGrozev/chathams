@@ -87,10 +87,10 @@ defmodule Chathams.Reminders do
   def current(%Staff{} = staff) do
     settings = Settings.get()
     balance = Ledger.balance(staff)
-    amount = Decimal.sub(balance, pending_total(staff))
+    pending = pending_total(staff)
 
     if settings.reminders_enabled and remindable?(staff) and
-         Decimal.compare(amount, settings.reminder_limit) == :gt do
+         above_limit?(staff, balance, pending, settings.reminder_limit) do
       level = level(max(staff.reminder_streak, 1), settings.reminders_before_firm)
 
       %{
@@ -113,6 +113,26 @@ defmodule Chathams.Reminders do
   def amount_due(staff_or_sid) do
     sid = sid_of(staff_or_sid)
     Decimal.sub(Ledger.balance(sid), pending_total(sid))
+  end
+
+  @doc """
+  True when a staff member is above the reminder limit.
+
+  The deciding amount is the balance less the pending payment claims, never
+  the raw balance. Only an active staff member can be above the limit: a
+  deactivated staff member is never reminded, so the Balances report leaves
+  their row unmarked and the home count leaves them out, and the number on
+  the home page matches the rows it links to. Being in the Directory and
+  having an email address decide delivery of a reminder, not this test.
+  """
+  @spec above_limit?(Staff.t(), Decimal.t(), Decimal.t(), Decimal.t()) :: boolean()
+  def above_limit?(
+        %Staff{} = staff,
+        balance,
+        pending_total,
+        limit \\ Settings.get(:reminder_limit)
+      ) do
+    active?(staff) and Decimal.compare(Decimal.sub(balance, pending_total), limit) == :gt
   end
 
   @doc """
@@ -148,18 +168,12 @@ defmodule Chathams.Reminders do
     staff
     |> Enum.filter(&remindable?/1)
     |> Enum.reduce(%{sent: [], failed: []}, fn member, acc ->
-      amount = amount_due(member, balances, pending)
+      balance = Map.get(balances, member.sid, zero())
+      pending_total = Map.get(pending, member.sid, zero())
+      amount = Decimal.sub(balance, pending_total)
 
-      if Decimal.compare(amount, settings.reminder_limit) == :gt do
-        send_one(
-          member,
-          amount,
-          Map.get(balances, member.sid, zero()),
-          settings,
-          today,
-          portal_url,
-          acc
-        )
+      if above_limit?(member, balance, pending_total, settings.reminder_limit) do
+        send_one(member, amount, balance, settings, today, portal_url, acc)
       else
         acc
       end
@@ -270,8 +284,11 @@ defmodule Chathams.Reminders do
       staff
       |> Enum.filter(&(&1.reminder_streak > 0))
       |> Enum.reject(fn member ->
+        balance = Map.get(balances, member.sid, zero())
+        pending_total = Map.get(pending, member.sid, zero())
+
         remindable?(member) and
-          Decimal.compare(amount_due(member, balances, pending), settings.reminder_limit) == :gt
+          above_limit?(member, balance, pending_total, settings.reminder_limit)
       end)
       |> Enum.map(& &1.sid)
 
@@ -284,11 +301,6 @@ defmodule Chathams.Reminders do
   end
 
   ## Reading
-
-  defp amount_due(staff, balances, pending) do
-    balance = Map.get(balances, staff.sid, zero())
-    Decimal.sub(balance, Map.get(pending, staff.sid, zero()))
-  end
 
   defp pending_total(sid) do
     sid |> Claims.pending_claims() |> Enum.reduce(zero(), &Decimal.add(&1.amount, &2))
@@ -319,10 +331,13 @@ defmodule Chathams.Reminders do
   defp text(settings, :firm), do: settings.reminder_text_firm
   defp text(settings, :normal), do: settings.reminder_text_normal
 
-  defp remindable?(%Staff{deactivated_at: nil, not_in_directory: false, email: email}),
-    do: is_binary(email) and String.trim(email) != ""
+  defp remindable?(%Staff{not_in_directory: false, email: email} = staff),
+    do: active?(staff) and is_binary(email) and String.trim(email) != ""
 
   defp remindable?(_staff), do: false
+
+  defp active?(%Staff{deactivated_at: nil}), do: true
+  defp active?(_staff), do: false
 
   defp sid_of(%Staff{sid: sid}), do: sid
   defp sid_of(sid) when is_binary(sid), do: Staff.normalize_sid(sid)

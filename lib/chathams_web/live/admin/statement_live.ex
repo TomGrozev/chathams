@@ -7,8 +7,8 @@ defmodule ChathamsWeb.Admin.StatementLive do
   use Blank.Web, :live_view
   use Blank.Authorization, :statement
 
+  alias Chathams.Money
   alias Chathams.Reports
-  alias ChathamsWeb.Money
   alias ChathamsWeb.StatementComponents
 
   on_mount {__MODULE__, :active_link}

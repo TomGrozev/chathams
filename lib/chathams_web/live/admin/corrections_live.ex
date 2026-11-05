@@ -12,6 +12,7 @@ defmodule ChathamsWeb.Admin.CorrectionsLive do
   use Blank.Authorization, :scan
 
   alias Chathams.Ledger
+  alias Chathams.Money
   alias Chathams.Scans
   alias Chathams.Scans.Scan
 
@@ -151,7 +152,7 @@ defmodule ChathamsWeb.Admin.CorrectionsLive do
          socket
          |> load()
          |> assign(:error, nil)
-         |> put_flash(:info, "Amount corrected to #{corrected.amount}.")}
+         |> put_flash(:info, "Amount corrected to #{Money.format(corrected.amount)}.")}
 
       {:error, %Ecto.Changeset{} = changeset} ->
         {:noreply, assign(socket, :error, changeset_message(changeset))}
@@ -177,7 +178,7 @@ defmodule ChathamsWeb.Admin.CorrectionsLive do
          socket
          |> load()
          |> assign(:error, nil)
-         |> put_flash(:info, "Payment corrected to #{corrected.amount}.")}
+         |> put_flash(:info, "Payment corrected to #{Money.format(corrected.amount)}.")}
 
       {:error, %Ecto.Changeset{} = changeset} ->
         {:noreply, assign(socket, :error, changeset_message(changeset))}
@@ -217,7 +218,7 @@ defmodule ChathamsWeb.Admin.CorrectionsLive do
       >
         <p class="text-sm">
           Page {purchase.row.page.number}, row {purchase.row.number}, box {purchase.number}:
-          <span class="font-semibold">{purchase.amount}</span>
+          <span class="font-semibold">{Money.format(purchase.amount)}</span>
           <span :if={purchase.review_state == "empty"}> (marked empty)</span>
         </p>
 
@@ -265,7 +266,7 @@ defmodule ChathamsWeb.Admin.CorrectionsLive do
       >
         <p class="text-sm">
           Page {payment.row.page.number}, row {payment.row.number}: cash paid
-          <span class="font-semibold">{payment.amount}</span>
+          <span class="font-semibold">{Money.format(payment.amount)}</span>
           for {payment.staff.full_name || payment.staff_sid}
         </p>
 

@@ -8,11 +8,21 @@ defmodule ChathamsWeb.Admin.ReportsAndHomeLiveTest do
   import Chathams.LedgerFixtures
   import Chathams.ScansFixtures
 
+  alias Chathams.Clock
   alias Chathams.Ledger
   alias Chathams.Repo
   alias Chathams.Settings
 
   setup %{conn: conn} do
+    previous = Application.get_env(:chathams, Clock)
+
+    on_exit(fn ->
+      case previous do
+        nil -> Application.delete_env(:chathams, Clock)
+        value -> Application.put_env(:chathams, Clock, value)
+      end
+    end)
+
     {:ok, conn, _user} = log_in_admin(conn)
     {:ok, conn: conn}
   end
@@ -37,7 +47,7 @@ defmodule ChathamsWeb.Admin.ReportsAndHomeLiveTest do
 
       assert page_rows(view) == [
                [high.sid, "High some last_name", "$20.00", "Yes", "Yes"],
-               [inactive.sid, "Gone some last_name", "$15.00", "No", "Yes"],
+               [inactive.sid, "Gone some last_name", "$15.00", "No", "No"],
                [low.sid, "Low some last_name", "$5.00", "Yes", "No"]
              ]
     end
@@ -56,6 +66,22 @@ defmodule ChathamsWeb.Admin.ReportsAndHomeLiveTest do
       |> render_change()
 
       assert has_element?(view, "#report-table", "$15.00")
+    end
+
+    test "defaults to the clock's today", %{conn: conn} do
+      Application.put_env(:chathams, Clock, today: ~D[2026-10-15])
+      staff = staff_fixture()
+      posted_scan(staff, "10.00", %{collected_on: ~D[2026-11-01]})
+
+      {:ok, view, _html} = live(conn, "/admin/reports/balances")
+
+      assert has_element?(
+               view,
+               "#report-filter input[name='filters[as_of]'][value='2026-10-15']"
+             )
+
+      assert has_element?(view, "#report-empty")
+      refute has_element?(view, "#report-table")
     end
 
     test "the CSV holds exactly the shown columns and rows", %{conn: conn} do
@@ -256,6 +282,27 @@ defmodule ChathamsWeb.Admin.ReportsAndHomeLiveTest do
       assert href(view, "#above-limit") == "/admin/reports/balances"
       assert href(view, "#scans-in-review") == "/admin/scans"
       assert href(view, "#pending-claims") == "/admin/payment-claims"
+    end
+
+    test "counts the same above-limit rows the balances report marks", %{conn: conn} do
+      reminder_limit("9.00")
+
+      high = staff_fixture()
+      claimed = staff_fixture()
+      inactive = staff_fixture(%{deactivated_at: DateTime.utc_now()})
+
+      posted_scan(high, "20.00")
+      posted_scan(claimed, "20.00")
+      posted_scan(inactive, "30.00")
+      _pending = claim_fixture(claimed, %{amount: "15.00"})
+
+      {:ok, home, _html} = live(conn, "/admin/home")
+      assert has_element?(home, "#above-limit", "1")
+
+      {:ok, report, _html} = live(conn, "/admin/reports/balances?as_of=2026-11-05")
+      marked = report |> page_rows() |> Enum.count(&(List.last(&1) == "Yes"))
+
+      assert marked == 1
     end
 
     test "is the admin landing page", %{conn: conn} do

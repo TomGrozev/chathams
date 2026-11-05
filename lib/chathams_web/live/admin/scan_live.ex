@@ -11,6 +11,7 @@ defmodule ChathamsWeb.Admin.ScanLive do
   use Blank.Web, :live_view
   use Blank.Authorization, :scan
 
+  alias Chathams.Clock
   alias Chathams.Ledger
   alias Chathams.Scans
 
@@ -46,7 +47,7 @@ defmodule ChathamsWeb.Admin.ScanLive do
       |> assign(:warning, nil)
       |> assign(:scan, nil)
       |> assign(:upload_error, nil)
-      |> assign(:form, to_form(%{"collected_on" => Date.utc_today()}, as: :scan))
+      |> assign(:form, to_form(%{"collected_on" => Clock.today()}, as: :scan))
       |> stream(:scans, Scans.list_scans())
 
     {:ok, socket}

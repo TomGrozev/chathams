@@ -8,6 +8,8 @@ defmodule ChathamsWeb.Admin.PosterLive do
   use ChathamsWeb, :live_view
   use Blank.Authorization, :product
 
+  alias Chathams.Clock
+  alias Chathams.Money
   alias Chathams.Products
 
   @print_date_format "%-d %B %Y"
@@ -101,7 +103,7 @@ defmodule ChathamsWeb.Admin.PosterLive do
             class="poster-item"
           >
             <span class="poster-product-name">{product.name}</span>
-            <span class="poster-price">{product.price}</span>
+            <span class="poster-price">{Money.format(product.price)}</span>
           </li>
         </ul>
       </section>
@@ -114,7 +116,7 @@ defmodule ChathamsWeb.Admin.PosterLive do
     {:ok,
      assign(socket,
        groups: Products.list_price_list(),
-       print_date: Calendar.strftime(Date.utc_today(), @print_date_format)
+       print_date: Calendar.strftime(Clock.today(), @print_date_format)
      ), layout: false}
   end
 end

@@ -11,6 +11,7 @@ defmodule Chathams.Reminders.Email do
 
   alias Chathams.Accounts.Staff
   alias Chathams.Claims.PaymentClaim
+  alias Chathams.Money
   alias Chathams.Settings
 
   @type content :: %{
@@ -45,8 +46,8 @@ defmodule Chathams.Reminders.Email do
 
     #{text}
 
-    Balance: #{money(content.balance)}
-    Last collection: #{money(content.last_collection_total)}
+    Balance: #{Money.format(content.balance)}
+    Last collection: #{Money.format(content.last_collection_total)}
     Pending claims: #{claims(content.claims)}
 
     #{content.bank_details}
@@ -62,7 +63,7 @@ defmodule Chathams.Reminders.Email do
   defp claims(claims) do
     lines =
       Enum.map(claims, fn claim ->
-        "\n  #{money(claim.amount)} claimed on #{date(claim.paid_on)}"
+        "\n  #{Money.format(claim.amount)} claimed on #{date(claim.paid_on)}"
       end)
 
     Enum.join(lines)
@@ -70,8 +71,6 @@ defmodule Chathams.Reminders.Email do
 
   defp full_name(%Staff{first_name: first_name, last_name: last_name}),
     do: String.trim("#{first_name} #{last_name}")
-
-  defp money(%Decimal{} = amount), do: "$" <> Decimal.to_string(amount, :normal)
 
   defp date(%Date{} = date), do: Calendar.strftime(date, "%-d %B %Y")
 end

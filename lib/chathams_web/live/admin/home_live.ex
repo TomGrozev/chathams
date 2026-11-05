@@ -9,8 +9,8 @@ defmodule ChathamsWeb.Admin.HomeLive do
   use Blank.Web, :live_view
   use Blank.Authorization, :home
 
+  alias Chathams.Money
   alias Chathams.Reports
-  alias ChathamsWeb.Money
 
   on_mount {__MODULE__, :active_link}
 

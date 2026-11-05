@@ -6,7 +6,18 @@ defmodule ChathamsWeb.Admin.PosterLiveTest do
   import Phoenix.LiveViewTest
   import Chathams.ProductsFixtures
 
+  alias Chathams.Clock
+
   setup %{conn: conn} do
+    previous = Application.get_env(:chathams, Clock)
+
+    on_exit(fn ->
+      case previous do
+        nil -> Application.delete_env(:chathams, Clock)
+        value -> Application.put_env(:chathams, Clock, value)
+      end
+    end)
+
     {:ok, conn, _user} = log_in_admin(conn)
     {:ok, conn: conn}
   end
@@ -35,9 +46,19 @@ defmodule ChathamsWeb.Admin.PosterLiveTest do
     end
 
     test "marks the poster with the print date", %{conn: conn} do
+      Application.put_env(:chathams, Clock, today: ~D[2030-01-15])
+
       {:ok, _view, html} = live(conn, "/admin/poster")
 
-      assert html =~ ~r/Prices as of \d{1,2} [A-Z][a-z]+ \d{4}/
+      assert html =~ "Prices as of 15 January 2030"
+    end
+
+    test "prints prices the way the price list does", %{conn: conn} do
+      tea = product_fixture(%{name: "Tea", category: "Drinks", price: "1.5"})
+
+      {:ok, view, _html} = live(conn, "/admin/poster")
+
+      assert has_element?(view, "#poster-product-#{tea.id}", "$1.50")
     end
 
     test "is an A4 portrait print page with millimetre sizes", %{conn: conn} do
