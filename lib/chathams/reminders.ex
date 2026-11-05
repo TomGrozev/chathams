@@ -52,9 +52,12 @@ defmodule Chathams.Reminders do
   inactive, not in the Directory, have no email, or are in credit get none.
   A staff member already reminded on this day is skipped, so running the job
   twice sends nothing the second time.
+
+  `portal_url` is the public address of the staff portal the email links to.
+  The caller supplies it so this context never reads the web layer.
   """
-  @spec send_due() :: {:ok, run()}
-  def send_due do
+  @spec send_due(String.t()) :: {:ok, run()}
+  def send_due(portal_url) when is_binary(portal_url) do
     settings = Settings.get()
     today = Clock.today()
     balances = Ledger.balances()
@@ -65,7 +68,7 @@ defmodule Chathams.Reminders do
 
     run =
       if settings.reminders_enabled and due?(today, settings),
-        do: deliver(staff, balances, pending, settings, today),
+        do: deliver(staff, balances, pending, settings, today, portal_url),
         else: %{sent: [], failed: []}
 
     {:ok, run}
@@ -141,14 +144,22 @@ defmodule Chathams.Reminders do
 
   ## Sending
 
-  defp deliver(staff, balances, pending, settings, today) do
+  defp deliver(staff, balances, pending, settings, today, portal_url) do
     staff
     |> Enum.filter(&remindable?/1)
     |> Enum.reduce(%{sent: [], failed: []}, fn member, acc ->
       amount = amount_due(member, balances, pending)
 
       if Decimal.compare(amount, settings.reminder_limit) == :gt do
-        send_one(member, amount, Map.get(balances, member.sid, zero()), settings, today, acc)
+        send_one(
+          member,
+          amount,
+          Map.get(balances, member.sid, zero()),
+          settings,
+          today,
+          portal_url,
+          acc
+        )
       else
         acc
       end
@@ -160,7 +171,7 @@ defmodule Chathams.Reminders do
   # finds the row taken and sends nothing. The row and the streak bump commit
   # before delivery, and are released again when delivery fails so the next
   # daily run can try.
-  defp send_one(staff, amount, balance, settings, today, acc) do
+  defp send_one(staff, amount, balance, settings, today, portal_url, acc) do
     case claim(staff, today, amount, balance, settings) do
       {:ok, {reminder, level}} ->
         email =
@@ -172,7 +183,7 @@ defmodule Chathams.Reminders do
             last_collection_total: last_collection_total(staff),
             claims: Claims.pending_claims(staff),
             bank_details: settings.bank_details,
-            portal_url: portal_url()
+            portal_url: portal_url
           })
 
         case Mailer.deliver(email) do
@@ -312,8 +323,6 @@ defmodule Chathams.Reminders do
     do: is_binary(email) and String.trim(email) != ""
 
   defp remindable?(_staff), do: false
-
-  defp portal_url, do: ChathamsWeb.Endpoint.url() <> "/"
 
   defp sid_of(%Staff{sid: sid}), do: sid
   defp sid_of(sid) when is_binary(sid), do: Staff.normalize_sid(sid)
