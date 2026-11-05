@@ -19,6 +19,8 @@ defmodule ChathamsWeb.Admin.ScanLive do
   @max_file_size 50_000_000
 
   @doc false
+  @spec on_mount(atom(), map(), map(), Phoenix.LiveView.Socket.t()) ::
+          {:cont, Phoenix.LiveView.Socket.t()}
   def on_mount(:active_link, _params, _session, socket) do
     # Blank.Nav only assigns an active link for registered admin pages. This
     # route is a LiveView inside the admin block, so give the layout a keyless
@@ -145,14 +147,7 @@ defmodule ChathamsWeb.Admin.ScanLive do
             {:noreply, assign(socket, :duplicate, existing)}
 
           {:error, %Ecto.Changeset{} = changeset} ->
-            message =
-              changeset
-              |> Ecto.Changeset.traverse_errors(fn {msg, _opts} -> msg end)
-              |> Enum.map_join(", ", fn {field, messages} ->
-                "#{field} #{Enum.join(messages, ", ")}"
-              end)
-
-            {:noreply, assign(socket, :upload_error, message)}
+            {:noreply, assign(socket, :upload_error, changeset_message(changeset))}
 
           {:error, {:storage, _reason}} ->
             {:noreply, assign(socket, :upload_error, "The scan file could not be stored.")}
@@ -161,6 +156,12 @@ defmodule ChathamsWeb.Admin.ScanLive do
       _ ->
         {:noreply, assign(socket, :upload_error, "Choose a PDF file.")}
     end
+  end
+
+  defp changeset_message(changeset) do
+    changeset
+    |> Ecto.Changeset.traverse_errors(fn {message, _opts} -> message end)
+    |> Enum.map_join(", ", fn {field, messages} -> "#{field} #{Enum.join(messages, ", ")}" end)
   end
 
   defp refresh(socket) do

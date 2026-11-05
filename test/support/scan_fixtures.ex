@@ -103,11 +103,7 @@ defmodule Chathams.ScanFixtures do
 
     for row <- 0..5, into: <<>> do
       for column <- 0..5, into: <<>> do
-        white =
-          row in 1..4 and column in 1..4 and
-            bits |> Enum.at(row - 1) |> String.at(column - 1) == "1"
-
-        :binary.copy(if(white, do: <<255>>, else: <<0>>), @marker_cell)
+        :binary.copy(marker_pixel(bits, row, column), @marker_cell)
       end
     end
     |> then(fn rows ->
@@ -117,31 +113,43 @@ defmodule Chathams.ScanFixtures do
     end)
   end
 
+  # Only the inner 4x4 cells carry data; the border stays black.
+  defp marker_pixel(bits, row, column) do
+    if marker_white?(bits, row, column), do: <<255>>, else: <<0>>
+  end
+
+  defp marker_white?(bits, row, column) do
+    row in 1..4 and column in 1..4 and
+      bits |> Enum.at(row - 1) |> String.at(column - 1) == "1"
+  end
+
   defp draw_rows(page, rows, unreadable) do
     rows
     |> Enum.with_index(1)
-    |> Enum.reduce(page, fn {row, number}, page ->
-      page =
-        Enum.reduce(
-          Template.price_boxes(number) ++ Template.cash_paid_boxes(number),
-          page,
-          fn rect, page ->
-            border(page, rect)
-          end
-        )
+    |> Enum.reduce(page, fn {row, number}, page -> draw_row(page, row, number, unreadable) end)
+  end
 
-      case row do
-        :blank ->
-          Enum.reduce(Template.sid_cells(number), page, fn rect, page -> border(page, rect) end)
+  defp draw_row(page, row, number, unreadable) do
+    page =
+      Enum.reduce(
+        Template.price_boxes(number) ++ Template.cash_paid_boxes(number),
+        page,
+        fn rect, page ->
+          border(page, rect)
+        end
+      )
 
-        {:printed, sid} ->
-          if number in unreadable do
-            noise(page, Template.qr_code(number))
-          else
-            draw_qr(page, number, sid)
-          end
-      end
-    end)
+    case row do
+      :blank ->
+        Enum.reduce(Template.sid_cells(number), page, fn rect, page -> border(page, rect) end)
+
+      {:printed, sid} ->
+        if number in unreadable do
+          noise(page, Template.qr_code(number))
+        else
+          draw_qr(page, number, sid)
+        end
+    end
   end
 
   defp draw_qr(page, row, sid) do
@@ -291,26 +299,24 @@ defmodule Chathams.ScanFixtures do
   defp draw_cells(page, rows, cells) do
     rows
     |> Enum.with_index(1)
-    |> Enum.reduce(page, fn {row, number}, page ->
-      case row do
-        :blank ->
-          cells
-          |> Enum.filter(fn {{cell_row, _cell}, _char} -> cell_row == number end)
-          |> Enum.reduce(page, fn {{_row, cell}, char}, page ->
-            rect = Enum.at(Template.sid_cells(number), cell - 1)
-            {x, y, w, h} = rect_px(rect)
+    |> Enum.reduce(page, fn {row, number}, page -> draw_row_cells(page, row, number, cells) end)
+  end
 
-            height =
-              fitted_height([{:glyph, char}], w - 2 * @text_margin, round(h * 0.65), @glyph_gap)
+  defp draw_row_cells(page, :blank, number, cells) do
+    cells
+    |> Enum.filter(fn {{cell_row, _cell}, _char} -> cell_row == number end)
+    |> Enum.reduce(page, fn {{_row, cell}, char}, page -> draw_cell(page, number, cell, char) end)
+  end
 
-            {glyph, width} = glyph(char, height)
-            paste(page, glyph, width, height, x + div(w - width, 2), y + div(h - height, 2))
-          end)
+  defp draw_row_cells(page, _row, _number, _cells), do: page
 
-        _ ->
-          page
-      end
-    end)
+  defp draw_cell(page, number, cell, char) do
+    rect = Enum.at(Template.sid_cells(number), cell - 1)
+    {x, y, w, h} = rect_px(rect)
+
+    height = fitted_height([{:glyph, char}], w - 2 * @text_margin, round(h * 0.65), @glyph_gap)
+    {glyph, width} = glyph(char, height)
+    paste(page, glyph, width, height, x + div(w - width, 2), y + div(h - height, 2))
   end
 
   defp draw_specks(page, places) do

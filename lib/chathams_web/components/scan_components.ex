@@ -16,6 +16,7 @@ defmodule ChathamsWeb.ScanComponents do
   attr :class, :any, default: nil, doc: "extra classes on the notice"
   attr :rest, :global
 
+  @spec files_expired(map()) :: Phoenix.LiveView.Rendered.t()
   def files_expired(assigns) do
     ~H"""
     <div id={@id} class={["alert alert-info", @class]} {@rest}>

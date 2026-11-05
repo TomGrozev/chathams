@@ -116,16 +116,17 @@ defmodule Mix.Tasks.Chathams.Cnn.Train do
     unless Enum.all?(@members, &File.exists?(Path.join(dir, &1))) do
       zip = Path.join(dir, "gzip.zip")
 
-      unless File.exists?(zip) do
-        Mix.shell().info("Downloading EMNIST to #{zip} ...")
-
-        case Req.get(@url, into: File.stream!(zip, [:write]), receive_timeout: :infinity) do
-          %{status: 200} -> :ok
-          %{status: status} -> Mix.raise("EMNIST download failed with status #{status}")
-        end
-      end
-
+      unless File.exists?(zip), do: download!(zip)
       extract!(zip, dir)
+    end
+  end
+
+  defp download!(zip) do
+    Mix.shell().info("Downloading EMNIST to #{zip} ...")
+
+    case Req.get(@url, into: File.stream!(zip, [:write]), receive_timeout: :infinity) do
+      %{status: 200} -> :ok
+      %{status: status} -> Mix.raise("EMNIST download failed with status #{status}")
     end
   end
 

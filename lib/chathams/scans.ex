@@ -18,6 +18,7 @@ defmodule Chathams.Scans do
   alias Chathams.Repo
   alias Chathams.Scan.{BoxRead, CellRead, PageRead, RowRead}
   alias Chathams.Scans.{Page, Scan}
+  alias Chathams.Scans.ReadWorker
   alias Chathams.Settings
   alias Chathams.Storage
 
@@ -317,21 +318,25 @@ defmodule Chathams.Scans do
   defp store_and_enqueue(scan, pdf) do
     case Storage.put(pdf_key(scan), pdf) do
       :ok ->
-        case enqueue(scan) do
-          {:ok, _job} ->
-            broadcast_change(scan)
-            {:ok, scan}
-
-          {:error, reason} ->
-            case record_failure(scan, "Could not start reading: #{inspect(reason)}") do
-              nil -> {:ok, scan}
-              failed -> {:ok, failed}
-            end
-        end
+        start_reading(scan)
 
       {:error, reason} ->
         Repo.delete!(scan)
         {:error, {:storage, reason}}
+    end
+  end
+
+  # A start failure is not an upload failure: the scan stays and is marked
+  # failed, so the admin can retry it from the scan page.
+  defp start_reading(scan) do
+    case enqueue(scan) do
+      {:ok, _job} ->
+        broadcast_change(scan)
+        {:ok, scan}
+
+      {:error, reason} ->
+        failed = record_failure(scan, "Could not start reading: #{inspect(reason)}")
+        {:ok, failed || scan}
     end
   end
 
@@ -344,7 +349,7 @@ defmodule Chathams.Scans do
 
   defp enqueue(scan) do
     %{"scan_id" => scan.id}
-    |> Chathams.Scans.ReadWorker.new()
+    |> ReadWorker.new()
     |> Oban.insert()
   end
 
@@ -420,25 +425,27 @@ defmodule Chathams.Scans do
 
   defp insert_pages(scan, pages) do
     Repo.transaction(fn ->
-      Enum.each(pages, fn %PageRead{} = page ->
-        case Repo.insert(
-               Page.changeset(%Page{}, %{
-                 scan_id: scan.id,
-                 number: page.number,
-                 status: to_string(page.status),
-                 image_key: page_image_key(scan, page.number),
-                 read: page_read_map(scan, page)
-               })
-             ) do
-          {:ok, _page} -> :ok
-          {:error, changeset} -> Repo.rollback(changeset)
-        end
-      end)
+      Enum.each(pages, &insert_page(scan, &1))
 
       scan
       |> Ecto.Changeset.change(status: "in_review", page_count: length(pages), read_error: nil)
       |> Repo.update!()
     end)
+  end
+
+  defp insert_page(scan, %PageRead{} = page) do
+    attrs = %{
+      scan_id: scan.id,
+      number: page.number,
+      status: to_string(page.status),
+      image_key: page_image_key(scan, page.number),
+      read: page_read_map(scan, page)
+    }
+
+    case Repo.insert(Page.changeset(%Page{}, attrs)) do
+      {:ok, _page} -> :ok
+      {:error, changeset} -> Repo.rollback(changeset)
+    end
   end
 
   defp page_read_map(scan, %PageRead{} = page) do

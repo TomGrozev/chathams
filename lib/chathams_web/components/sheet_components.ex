@@ -16,6 +16,7 @@ defmodule ChathamsWeb.SheetComponents do
   attr :settings, :map, required: true
   attr :id, :string, default: "ledger-sheet"
 
+  @spec ledger_sheet(map()) :: Phoenix.LiveView.Rendered.t()
   def ledger_sheet(assigns) do
     ~H"""
     <div id={@id} class="ledger-sheet">

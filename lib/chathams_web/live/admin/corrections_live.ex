@@ -42,23 +42,27 @@ defmodule ChathamsWeb.Admin.CorrectionsLive do
   @impl Phoenix.LiveView
   def handle_params(%{"id" => id}, _url, socket) do
     case Integer.parse(id) do
-      {scan_id, ""} ->
-        case Scans.get_scan(scan_id) do
-          %Scan{} = scan ->
-            if Ledger.posted?(scan) do
-              {:noreply, load(socket, scan)}
-            else
-              {:noreply,
-               push_navigate(socket, to: Path.join(socket.assigns.path_prefix, "/scans"))}
-            end
+      {scan_id, ""} -> open_scan(socket, scan_id)
+      _ -> back_to_scans(socket)
+    end
+  end
 
-          _other ->
-            {:noreply, push_navigate(socket, to: Path.join(socket.assigns.path_prefix, "/scans"))}
+  defp open_scan(socket, scan_id) do
+    case Scans.get_scan(scan_id) do
+      %Scan{} = scan ->
+        if Ledger.posted?(scan) do
+          {:noreply, load(socket, scan)}
+        else
+          back_to_scans(socket)
         end
 
-      _ ->
-        {:noreply, push_navigate(socket, to: Path.join(socket.assigns.path_prefix, "/scans"))}
+      _other ->
+        back_to_scans(socket)
     end
+  end
+
+  defp back_to_scans(socket) do
+    {:noreply, push_navigate(socket, to: Path.join(socket.assigns.path_prefix, "/scans"))}
   end
 
   @impl Phoenix.LiveView

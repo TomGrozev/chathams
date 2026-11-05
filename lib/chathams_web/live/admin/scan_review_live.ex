@@ -23,6 +23,8 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
   on_mount {__MODULE__, :active_link}
 
   @doc false
+  @spec on_mount(atom(), map(), map(), Phoenix.LiveView.Socket.t()) ::
+          {:cont, Phoenix.LiveView.Socket.t()}
   def on_mount(:active_link, _params, _session, socket) do
     # Blank.Nav only assigns an active link for registered admin pages. This
     # route is a LiveView inside the admin block, so give the layout a keyless
