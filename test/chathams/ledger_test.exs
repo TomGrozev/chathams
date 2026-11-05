@@ -372,6 +372,27 @@ defmodule Chathams.LedgerTest do
       assert Decimal.equal?(Ledger.balance(staff), Decimal.new("6.00"))
     end
 
+    test "records the acting admin when a duplicate page is excluded" do
+      staff = staff_fixture()
+      reads = [page(1, [printed_row(1, staff.sid, boxes: three_price_boxes())])]
+
+      assert {:ok, _first} = Ledger.ingest_scan(scan_with(reads, %{original_file_name: "a.pdf"}))
+      assert {:ok, second} = Ledger.ingest_scan(scan_with(reads, %{original_file_name: "b.pdf"}))
+
+      assert [%Flag{duplicate: duplicate, page: page}] = Ledger.list_flags(second)
+      actor = admin_context()
+
+      assert {:ok, _} =
+               Ledger.decide_duplicate(second, duplicate, :exclude, audit_context: actor)
+
+      excluded = Repo.get!(Chathams.Scans.Page, page.id)
+      assert excluded.excluded_by_id == actor.user_id
+
+      assert [log] = Audit.list_all(where: [action: "app.page_excluded"])
+      assert log.user_id == actor.user_id
+      assert log.params["page_id"] == page.id
+    end
+
     test "marks each earlier box as matching, differing or missing on this page" do
       staff = staff_fixture()
 
@@ -586,6 +607,78 @@ defmodule Chathams.LedgerTest do
       assert {:ok, included} = Ledger.include_page(scan, excluded)
       assert included.excluded_at == nil
       assert [_flag] = Ledger.list_flags(scan)
+    end
+  end
+
+  describe "including a page after Post" do
+    test "writes the cash payments the page owes" do
+      staff = staff_fixture()
+
+      reads = [
+        page(1, [
+          printed_row(1, staff.sid, boxes: [price_box(1, "10.00"), cash_box(1, "4.00")])
+        ])
+      ]
+
+      assert {:ok, scan} =
+               Ledger.ingest_scan(scan_with(reads, %{collected_on: ~D[2026-11-01]}))
+
+      page = hd(Scans.get_scan_with_pages!(scan.id).pages)
+
+      assert {:ok, _excluded} = Ledger.exclude_page(scan, page, :blank_page)
+      assert {:ok, posted} = Ledger.post_scan(scan)
+      assert Repo.aggregate(Payment, :count) == 0
+
+      assert {:ok, included} =
+               Ledger.include_page(posted, Repo.get!(Chathams.Scans.Page, page.id))
+
+      assert included.excluded_at == nil
+      assert [payment] = Ledger.payments_for_scan(posted)
+      assert Decimal.equal?(payment.amount, Decimal.new("4.00"))
+      assert payment.row_id
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("6.00"))
+    end
+
+    test "refuses a page with a row that has no staff member" do
+      reads = [page(1, [printed_row(1, "???????", boxes: [price_box(1, "2.00")])])]
+      assert {:ok, scan} = Ledger.ingest_scan(scan_with(reads))
+      page = hd(Scans.get_scan_with_pages!(scan.id).pages)
+
+      assert {:ok, _excluded} = Ledger.exclude_page(scan, page, :blank_page)
+      assert {:ok, posted} = Ledger.post_scan(scan)
+
+      assert {:error, {:blocked, blockers}} =
+               Ledger.include_page(posted, Repo.get!(Chathams.Scans.Page, page.id))
+
+      assert Enum.any?(blockers, &match?({:row_without_staff, _row}, &1))
+      assert Repo.get!(Chathams.Scans.Page, page.id).excluded_at
+      assert Repo.aggregate(Payment, :count) == 0
+    end
+
+    test "refuses a page with a box that was never reviewed" do
+      staff = staff_fixture()
+
+      reads = [
+        page(1, [
+          printed_row(1, staff.sid, boxes: [price_box(1, "2.00", score: 0.4)])
+        ])
+      ]
+
+      assert {:ok, scan} = Ledger.ingest_scan(scan_with(reads))
+      page = hd(Scans.get_scan_with_pages!(scan.id).pages)
+
+      assert {:ok, _excluded} = Ledger.exclude_page(scan, page, :blank_page)
+      assert {:ok, posted} = Ledger.post_scan(scan)
+
+      assert {:error, {:blocked, blockers}} =
+               Ledger.include_page(posted, Repo.get!(Chathams.Scans.Page, page.id))
+
+      assert Enum.any?(
+               blockers,
+               &match?({:open_flag, %Flag{kind: :low_score_amount}}, &1)
+             )
+
+      assert Repo.get!(Chathams.Scans.Page, page.id).excluded_at
     end
   end
 

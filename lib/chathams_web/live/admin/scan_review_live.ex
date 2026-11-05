@@ -364,6 +364,7 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
               group_left={@group_left}
               match={@match}
               threshold={@threshold}
+              audit_context={@audit_context}
             />
           </div>
 
@@ -571,6 +572,7 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
   attr :group_left, :integer
   attr :match, :any
   attr :threshold, :any
+  attr :audit_context, :any, required: true, doc: "the acting admin, for audit entries"
 
   defp card(%{current: nil} = assigns) do
     ~H"""
@@ -759,6 +761,7 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
         id={"duplicate-compare-#{@dup.id}"}
         scan={@scan}
         duplicate={@dup}
+        audit_context={@audit_context}
       />
     </div>
     """
@@ -950,10 +953,23 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
   def handle_event("include_page", %{"page" => page_id}, socket) do
     page = find_page(socket.assigns.pages, page_id)
 
-    {:ok, _page} =
-      Ledger.include_page(socket.assigns.scan, page, audit_context: socket.assigns.audit_context)
+    case Ledger.include_page(socket.assigns.scan, page,
+           audit_context: socket.assigns.audit_context
+         ) do
+      {:ok, _page} ->
+        {:noreply, load(socket)}
 
-    {:noreply, load(socket)}
+      {:error, {:blocked, blockers}} ->
+        {:noreply,
+         put_flash(
+           socket,
+           :error,
+           "This page cannot come back yet. " <> Enum.map_join(blockers, " ", &blocker_text/1)
+         )}
+
+      {:error, _reason} ->
+        {:noreply, put_flash(socket, :error, "The page could not be included.")}
+    end
   end
 
   def handle_event("toggle_will_post", _params, socket),

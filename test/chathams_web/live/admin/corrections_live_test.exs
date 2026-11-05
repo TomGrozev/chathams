@@ -91,6 +91,25 @@ defmodule ChathamsWeb.Admin.CorrectionsLiveTest do
     assert Decimal.equal?(Ledger.balance(staff), Decimal.new("10.00"))
   end
 
+  test "refuses to include a page with a row that has no staff member and names the row", %{
+    conn: conn
+  } do
+    scan = ownerless_posted_scan()
+    page = hd(Scans.get_scan_with_pages!(scan.id).pages)
+
+    {:ok, view, _html} = live(conn, "/admin/scans/#{scan.id}/corrections")
+
+    view
+    |> element("#include-page-#{page.id}")
+    |> render_click()
+
+    html = render(view)
+    assert html =~ "This page cannot come back yet."
+    assert html =~ "Row 1 has no staff member."
+    assert hd(Scans.get_scan_with_pages!(scan.id).pages).excluded_at
+    assert Ledger.payments_for_scan(scan) == []
+  end
+
   test "requires a note for an other exclusion", %{conn: conn} do
     staff = staff_fixture()
     {scan, _purchase} = posted_scan(staff, "10.00")
@@ -147,6 +166,54 @@ defmodule ChathamsWeb.Admin.CorrectionsLiveTest do
              view,
              ~s|#scan-corrections[href="/admin/scans/#{scan.id}/corrections"]|
            )
+  end
+
+  # A page with a row that has no staff member can only be posted while the
+  # page is excluded, which is the state that makes an inclusion unsafe.
+  defp ownerless_posted_scan do
+    scan = Chathams.ScansFixtures.scan_fixture(%{collected_on: ~D[2026-11-01]})
+
+    :ok =
+      Scans.record_reading(scan, [
+        %Chathams.Scan.PageRead{
+          number: 1,
+          status: :ok,
+          image: <<137, 80, 78, 71, 1>>,
+          width_px: 2480,
+          height_px: 3508,
+          dpi: 300,
+          template: Chathams.Sheet.Template,
+          template_version: 1,
+          markers: [],
+          rows: [
+            %Chathams.Scan.RowRead{
+              number: 1,
+              kind: :printed,
+              sid: "ZZZ9999",
+              sid_source: :qr_code,
+              cells: [],
+              boxes: [
+                %Chathams.Scan.BoxRead{
+                  kind: :price_box,
+                  number: 1,
+                  amount: Decimal.new("2.00"),
+                  characters: [%{char: "2", score: 0.99, x_px: 0}],
+                  score: 0.99,
+                  cuts: [],
+                  crop: <<1, 2, 3>>
+                }
+              ]
+            }
+          ]
+        }
+      ])
+
+    scan = Scans.get_scan_with_pages!(scan.id)
+    {:ok, scan} = Ledger.ingest_scan(scan)
+    page = hd(Scans.get_scan_with_pages!(scan.id).pages)
+    {:ok, _excluded} = Ledger.exclude_page(scan, page, :blank_page)
+    {:ok, posted} = Ledger.post_scan(scan)
+    posted
   end
 
   defp log_in_admin(conn) do

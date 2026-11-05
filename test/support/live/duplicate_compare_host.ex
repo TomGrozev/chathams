@@ -7,6 +7,7 @@ defmodule ChathamsWeb.DuplicateCompareHost do
 
   use ChathamsWeb, :live_view
 
+  alias Blank.Audit.AuditLog
   alias Chathams.Ledger
   alias Chathams.Scans
 
@@ -18,6 +19,7 @@ defmodule ChathamsWeb.DuplicateCompareHost do
       id="duplicate-compare"
       scan={@scan}
       duplicate={@duplicate}
+      audit_context={@audit_context}
     />
     """
   end
@@ -27,7 +29,7 @@ defmodule ChathamsWeb.DuplicateCompareHost do
     scan = Scans.get_scan_with_pages!(session["scan_id"])
     duplicate = Enum.find_value(Ledger.list_flags(scan), & &1.duplicate)
 
-    {:ok, assign(socket, scan: scan, duplicate: duplicate)}
+    {:ok, assign(socket, scan: scan, duplicate: duplicate, audit_context: AuditLog.system())}
   end
 
   # The component tells its parent which flag was decided; the host only needs

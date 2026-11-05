@@ -76,7 +76,7 @@ defmodule Chathams.Ledger do
   @type exclusion_reason :: :duplicate | :blank_page | :unreadable | :other
 
   @typedoc """
-  Options for `exclude_page/4` and `include_page/3`.
+  Options for `exclude_page/4`, `include_page/3` and `decide_duplicate/4`.
 
     * `:note` — required when the reason is `:other`, ignored otherwise.
     * `:audit_context` — who made the change. Defaults to a system actor.
@@ -140,6 +140,14 @@ defmodule Chathams.Ledger do
         }
 
   @type exclusion_error :: decision_error() | :note_required
+
+  @typedoc """
+  Why an inclusion is refused. `{:blocked, blockers}` means the page cannot
+  pass the Post gates, so including it on a posted scan would post amounts no
+  admin reviewed. The blockers name what to fix first, using the Post blocker
+  shape.
+  """
+  @type include_error :: decision_error() | {:blocked, [blocker()]}
 
   @doc """
   Turns the page reads stored on `scan` into ledger records.
@@ -241,13 +249,22 @@ defmodule Chathams.Ledger do
   """
   @spec list_flags(Scan.t()) :: [Flag.t()]
   def list_flags(%Scan{} = scan) do
+    scan
+    |> scan_pages()
+    |> flags_for(scan, [])
+  end
+
+  defp scan_pages(%Scan{id: scan_id}) do
+    Repo.all(from p in Page, where: p.scan_id == ^scan_id, order_by: p.number)
+  end
+
+  # `extra_ids` names excluded pages to treat as included, so an inclusion can
+  # ask what would still block this page at Post.
+  defp flags_for(pages, scan, extra_ids) do
     threshold = Settings.get(:review_threshold)
-
-    pages =
-      Repo.all(from p in Page, where: p.scan_id == ^scan.id, order_by: p.number)
-
     pages_by_id = Map.new(pages, &{&1.id, &1})
-    active_ids = for page <- pages, is_nil(page.excluded_at), do: page.id
+    active? = fn page -> is_nil(page.excluded_at) or page.id in extra_ids end
+    active_ids = for page <- pages, active?.(page), do: page.id
 
     rows =
       if active_ids == [] do
@@ -267,7 +284,7 @@ defmodule Chathams.Ledger do
     page_flags =
       for page <- pages,
           page.status == "missing_markers",
-          is_nil(page.excluded_at) do
+          active?.(page) do
         {{0, page.number, 0, 0}, %Flag{kind: :page_flag, page: page, score: nil}}
       end
 
@@ -283,7 +300,7 @@ defmodule Chathams.Ledger do
         sid_flag(row, Map.fetch!(pages_by_id, row.page_id))
       end
 
-    (page_flags ++ box_flags ++ sid_flags ++ duplicate_flags(scan))
+    (page_flags ++ box_flags ++ sid_flags ++ duplicate_flags(scan, active_ids))
     |> Enum.sort_by(fn {key, _flag} -> key end)
     |> Enum.map(&elem(&1, 1))
   end
@@ -464,36 +481,38 @@ defmodule Chathams.Ledger do
   Decides a duplicate flag.
 
   `:keep` leaves the page in the scan. `:exclude` excludes the page with the
-  Duplicate reason. Either decision closes the flag.
+  Duplicate reason. Either decision closes the flag. Options are
+  `:audit_context`, the admin making the decision; a system actor is the
+  default.
   """
-  @spec decide_duplicate(Scan.t(), DuplicateFlag.t(), DuplicateFlag.decision()) ::
+  @spec decide_duplicate(Scan.t(), DuplicateFlag.t(), DuplicateFlag.decision(), exclusion_opts()) ::
           {:ok, DuplicateFlag.t()} | {:error, decision_error()}
-  def decide_duplicate(%Scan{} = scan, %DuplicateFlag{} = duplicate_flag, decision)
+  def decide_duplicate(%Scan{} = scan, %DuplicateFlag{} = duplicate_flag, decision, opts \\ [])
       when decision in [:keep, :exclude] do
     with :ok <- editable(scan),
          {:ok, duplicate_flag, page} <- fetch_duplicate_flag(scan, duplicate_flag) do
       Repo.transaction(fn ->
-        decide_duplicate_tx(scan, page, decision, duplicate_flag)
+        decide_duplicate_tx(scan, page, decision, duplicate_flag, opts)
       end)
     end
   end
 
-  defp decide_duplicate_tx(scan, page, decision, duplicate_flag) do
-    case apply_duplicate_decision(scan, page, decision, duplicate_flag) do
+  defp decide_duplicate_tx(scan, page, decision, duplicate_flag, opts) do
+    case apply_duplicate_decision(scan, page, decision, duplicate_flag, opts) do
       {:ok, flag} -> flag
       {:error, reason} -> Repo.rollback(reason)
     end
   end
 
-  defp apply_duplicate_decision(scan, page, :exclude, duplicate_flag) do
-    case exclude_page(scan, page, :duplicate) do
+  defp apply_duplicate_decision(scan, page, :exclude, duplicate_flag, opts) do
+    case exclude_page(scan, page, :duplicate, opts) do
       {:ok, _page} -> set_duplicate_decision(duplicate_flag, "exclude")
       {:error, _} = error -> error
     end
   end
 
-  defp apply_duplicate_decision(scan, page, :keep, duplicate_flag) do
-    case release_duplicate_page(scan, page) do
+  defp apply_duplicate_decision(scan, page, :keep, duplicate_flag, opts) do
+    case release_duplicate_page(scan, page, opts) do
       {:ok, _page} -> set_duplicate_decision(duplicate_flag, "keep")
       {:error, _} = error -> error
     end
@@ -546,20 +565,33 @@ defmodule Chathams.Ledger do
   Includes an excluded page again.
 
   The page counts in every report again and its duplicate flags reopen without
-  a decision. Options are `:audit_context`.
+  a decision.
+
+  Including a page of a posted scan also puts back what Post did not write for
+  it: unreviewed boxes are confirmed at their read amount, and the cash
+  payments the page owes are written, as Post would have. The inclusion is
+  refused with `{:error, {:blocked, blockers}}` when the page cannot pass the
+  Post gates (an open flag, a row with filled boxes and no staff member, or an
+  undecided duplicate), naming what to fix first; the page then stays excluded.
+
+  Options are `:audit_context`.
   """
   @spec include_page(Scan.t(), Page.t(), exclusion_opts()) ::
-          {:ok, Page.t()} | {:error, decision_error()}
+          {:ok, Page.t()} | {:error, include_error()}
   def include_page(%Scan{} = scan, %Page{} = page, opts \\ []) do
     audit_context = Keyword.get(opts, :audit_context, AuditLog.system())
 
     case fetch_page(scan, page) do
-      {:ok, page} -> Repo.transaction(fn -> include_page_tx(page, audit_context) end)
+      {:ok, page} -> Repo.transaction(fn -> include_page_tx(scan, page, audit_context) end)
       {:error, _} = error -> error
     end
   end
 
-  defp include_page_tx(page, audit_context) do
+  defp include_page_tx(scan, page, audit_context) do
+    scan = Repo.get!(Scan, scan.id)
+
+    gate_page_inclusion!(scan, page)
+
     attrs = %{
       excluded_at: nil,
       excluded_by_id: nil,
@@ -574,12 +606,51 @@ defmodule Chathams.Ledger do
           set: [decision: nil, updated_at: now()]
         )
 
+        restore_posted_page!(scan, page, audit_context)
         Audit.log!(audit_context, "app.page_included", %{page_id: page.id})
         page
 
       {:error, changeset} ->
         Repo.rollback(changeset)
     end
+  end
+
+  # Post skips an excluded page, so nothing on it was gated or written. Ask
+  # what Post would have asked had the page been included, before putting it
+  # back, because after Post none of it can be repaired.
+  defp gate_page_inclusion!(%Scan{} = scan, page) do
+    if posted?(scan) do
+      case page_post_blockers(scan, page) do
+        [] -> :ok
+        blockers -> Repo.rollback({:blocked, blockers})
+      end
+    else
+      :ok
+    end
+  end
+
+  # The row-linked cash payments are written only by Post, so a page excluded
+  # before Post owes them. A page excluded after Post already has them: Post
+  # writes all of a page's payments or none. Post also accepts a box it never
+  # flagged at its read amount, so an inclusion does the same for the page.
+  defp restore_posted_page!(%Scan{status: status} = scan, page, audit_context)
+       when status in @posted_statuses do
+    unless payments_for_page?(page) do
+      confirm_page_open_boxes!(page)
+      insert_cash_payments!(scan, audit_context, page.id)
+    end
+  end
+
+  defp restore_posted_page!(_scan, _page, _audit_context), do: :ok
+
+  defp payments_for_page?(%Page{id: page_id}) do
+    Repo.exists?(
+      from(payment in Payment,
+        join: r in Row,
+        on: r.id == payment.row_id,
+        where: r.page_id == ^page_id
+      )
+    )
   end
 
   @doc """
@@ -1469,7 +1540,7 @@ defmodule Chathams.Ledger do
      }}
   end
 
-  defp duplicate_flags(scan) do
+  defp duplicate_flags(scan, active_ids) do
     from(d in DuplicateFlag,
       join: page in Page,
       on: page.id == d.page_id,
@@ -1477,7 +1548,7 @@ defmodule Chathams.Ledger do
       on: matching.id == d.matching_page_id,
       where: page.scan_id == ^scan.id,
       where: is_nil(d.decision),
-      where: is_nil(page.excluded_at) and is_nil(matching.excluded_at),
+      where: page.id in ^active_ids and is_nil(matching.excluded_at),
       select: {d, page}
     )
     |> Repo.all()
@@ -1998,13 +2069,13 @@ defmodule Chathams.Ledger do
     Repo.update(DuplicateFlag.changeset(duplicate, %{decision: decision}))
   end
 
-  defp release_duplicate_page(_scan, %Page{excluded_at: nil} = page), do: {:ok, page}
+  defp release_duplicate_page(_scan, %Page{excluded_at: nil} = page, _opts), do: {:ok, page}
 
-  defp release_duplicate_page(scan, %Page{exclusion_reason: "duplicate"} = page) do
-    include_page(scan, page)
+  defp release_duplicate_page(scan, %Page{exclusion_reason: "duplicate"} = page, opts) do
+    include_page(scan, page, opts)
   end
 
-  defp release_duplicate_page(_scan, page), do: {:ok, page}
+  defp release_duplicate_page(_scan, page, _opts), do: {:ok, page}
 
   defp exclusion_note(:other, note) when is_binary(note) do
     case String.trim(note) do
@@ -2019,19 +2090,32 @@ defmodule Chathams.Ledger do
   ## Post
 
   defp post_blockers(scan) do
-    flag_blockers =
-      Enum.flat_map(list_flags(scan), fn
-        %Flag{kind: :duplicate_page, duplicate: duplicate} ->
-          [{:undecided_duplicate, duplicate}]
-
-        flag ->
-          [{:open_flag, flag}]
-      end)
-
-    flag_blockers ++ rows_without_staff(scan)
+    Enum.flat_map(list_flags(scan), &blocker_for_flag/1) ++ rows_without_staff(scan)
   end
 
-  defp rows_without_staff(scan) do
+  # The gates Post applies to one page that is currently excluded, as if it
+  # were included. Post skips an excluded page, so nothing on it has been
+  # checked or decided.
+  defp page_post_blockers(%Scan{} = scan, page) do
+    page
+    |> scan_page_flags(scan)
+    |> Enum.flat_map(&blocker_for_flag/1)
+    |> Kernel.++(rows_without_staff(page))
+  end
+
+  defp scan_page_flags(page, scan) do
+    scan
+    |> scan_pages()
+    |> flags_for(scan, [page.id])
+    |> Enum.filter(&(&1.page.id == page.id))
+  end
+
+  defp blocker_for_flag(%Flag{kind: :duplicate_page, duplicate: duplicate}),
+    do: [{:undecided_duplicate, duplicate}]
+
+  defp blocker_for_flag(flag), do: [{:open_flag, flag}]
+
+  defp rows_without_staff(%Scan{} = scan) do
     from(r in Row,
       join: p in Page,
       on: p.id == r.page_id,
@@ -2039,6 +2123,13 @@ defmodule Chathams.Ledger do
       where: is_nil(p.excluded_at) and is_nil(r.staff_sid),
       order_by: [p.number, r.number]
     )
+    |> Repo.all()
+    |> Enum.filter(&row_posts_boxes?/1)
+    |> Enum.map(&{:row_without_staff, &1})
+  end
+
+  defp rows_without_staff(%Page{id: page_id}) do
+    from(r in Row, where: r.page_id == ^page_id and is_nil(r.staff_sid), order_by: r.number)
     |> Repo.all()
     |> Enum.filter(&row_posts_boxes?/1)
     |> Enum.map(&{:row_without_staff, &1})
@@ -2071,36 +2162,35 @@ defmodule Chathams.Ledger do
 
   # A box that was never flagged is accepted at its read amount. Marking it
   # confirmed at Post keeps the one review state meaningful and keeps the
-  # balance query from guessing.
-  defp confirm_open_boxes!(scan) do
-    from(b in Purchase,
-      join: r in Row,
-      on: r.id == b.row_id,
-      join: p in Page,
-      on: p.id == r.page_id,
-      where: p.scan_id == ^scan.id and b.review_state == "open"
-    )
-    |> Repo.all()
-    |> Enum.each(fn box ->
-      Repo.update!(Purchase.changeset(box, %{review_state: "confirmed", amount: box.read_amount}))
-    end)
+  # balance query from guessing. An excluded page is not confirmed: it posts
+  # nothing, and including it later runs the same rule for that page alone.
+  defp confirm_open_boxes!(scan),
+    do: confirm_open_boxes_where(dynamic([b, r, p], p.scan_id == ^scan.id))
 
-    from(b in CashPaidBoxRead,
+  defp confirm_page_open_boxes!(page),
+    do: confirm_open_boxes_where(dynamic([b, r, p], p.id == ^page.id))
+
+  defp confirm_open_boxes_where(condition) do
+    confirm_boxes!(Purchase, condition)
+    confirm_boxes!(CashPaidBoxRead, condition)
+  end
+
+  defp confirm_boxes!(schema, condition) do
+    from(b in schema,
       join: r in Row,
       on: r.id == b.row_id,
       join: p in Page,
       on: p.id == r.page_id,
-      where: p.scan_id == ^scan.id and b.review_state == "open"
+      where: is_nil(p.excluded_at) and b.review_state == "open",
+      where: ^condition
     )
     |> Repo.all()
     |> Enum.each(fn box ->
-      Repo.update!(
-        CashPaidBoxRead.changeset(box, %{review_state: "confirmed", amount: box.read_amount})
-      )
+      Repo.update!(schema.changeset(box, %{review_state: "confirmed", amount: box.read_amount}))
     end)
   end
 
-  defp insert_cash_payments!(scan, audit_context) do
+  defp insert_cash_payments!(scan, audit_context, page_id \\ nil) do
     from(b in CashPaidBoxRead,
       join: r in Row,
       on: r.id == b.row_id,
@@ -2111,6 +2201,7 @@ defmodule Chathams.Ledger do
       where: not is_nil(b.amount),
       select: {b, r.staff_sid}
     )
+    |> maybe_page(page_id)
     |> Repo.all()
     |> Enum.each(fn {box, staff_sid} ->
       attrs = %{
@@ -2126,6 +2217,12 @@ defmodule Chathams.Ledger do
       |> Payment.changeset(attrs)
       |> Repo.insert!()
     end)
+  end
+
+  defp maybe_page(query, nil), do: query
+
+  defp maybe_page(query, page_id) do
+    where(query, [b, r, p], p.id == ^page_id)
   end
 
   ## Balance query

@@ -12,7 +12,8 @@ defmodule ChathamsWeb.Admin.DuplicateCompare do
     * a dash when the earlier box is not on this page at all.
 
   Escape, the Close button, or the backdrop closes the overlay. The two
-  decision buttons call `Chathams.Ledger.decide_duplicate/3`. After a decision
+  decision buttons call `Chathams.Ledger.decide_duplicate/4` with the parent's
+  `audit_context`, so an exclusion records the acting admin. After a decision
   the component sends `{:duplicate_decided, flag}` to the LiveView that renders
   it, so the review screen can reload its flags and the page.
   """
@@ -55,7 +56,12 @@ defmodule ChathamsWeb.Admin.DuplicateCompare do
       when decision in ["keep", "exclude"] do
     decision = if decision == "keep", do: :keep, else: :exclude
 
-    case Ledger.decide_duplicate(socket.assigns.scan, socket.assigns.duplicate, decision) do
+    case Ledger.decide_duplicate(
+           socket.assigns.scan,
+           socket.assigns.duplicate,
+           decision,
+           audit_context: socket.assigns.audit_context
+         ) do
       {:ok, flag} ->
         send(self(), {:duplicate_decided, flag})
 
