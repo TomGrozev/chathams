@@ -243,7 +243,7 @@ defmodule ChathamsWeb.Admin.CorrectionsLive do
       >
         <p class="text-sm">
           Page {purchase.row.page.number}, row {purchase.row.number}, box {purchase.number}:
-          <span class="font-semibold">{Money.format(purchase.amount)}</span>
+          <span class="font-semibold">{amount_text(purchase.amount)}</span>
           <span :if={purchase.review_state == "empty"}> (marked empty)</span>
         </p>
 
@@ -401,6 +401,9 @@ defmodule ChathamsWeb.Admin.CorrectionsLive do
   defp find_page(pages, id) do
     Enum.find(pages, &(Integer.to_string(&1.id) == id))
   end
+
+  defp amount_text(nil), do: "no amount"
+  defp amount_text(amount), do: Money.format(amount)
 
   defp changeset_message(changeset) do
     changeset
