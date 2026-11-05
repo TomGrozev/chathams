@@ -158,18 +158,26 @@ defmodule Chathams.Ledger do
       threshold = Settings.get(:review_threshold)
 
       Enum.each(scan.pages, fn page ->
-        Enum.each(page.read["rows"] || [], fn read ->
-          row = insert_row!(page, read)
-          filled? = insert_boxes!(row, read["boxes"] || [])
-          auto_match_row(row, read, filled?, threshold)
-        end)
+        ingest_page!(page, threshold)
       end)
 
-      case detect_duplicates(scan, :all) do
-        :ok -> Repo.get!(Scan, scan.id)
-        {:error, reason} -> Repo.rollback(reason)
-      end
+      finish_ingest(scan)
     end)
+  end
+
+  defp ingest_page!(page, threshold) do
+    Enum.each(page.read["rows"] || [], fn read ->
+      row = insert_row!(page, read)
+      filled? = insert_boxes!(row, read["boxes"] || [])
+      auto_match_row(row, read, filled?, threshold)
+    end)
+  end
+
+  defp finish_ingest(scan) do
+    case detect_duplicates(scan, :all) do
+      :ok -> Repo.get!(Scan, scan.id)
+      {:error, reason} -> Repo.rollback(reason)
+    end
   end
 
   @doc """
@@ -202,16 +210,20 @@ defmodule Chathams.Ledger do
           false ->
             # A caller's scan may carry an empty pages preload from before the
             # reading landed; ingest_scan/1 reloads the pages itself.
-            case ingest_scan(scan) do
-              {:ok, _scan} -> :ok
-              {:error, changeset} -> Repo.rollback(changeset)
-            end
+            ingest_locked(scan)
         end
       end)
 
     case result do
       {:ok, :ok} -> :ok
       {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp ingest_locked(scan) do
+    case ingest_scan(scan) do
+      {:ok, _scan} -> :ok
+      {:error, changeset} -> Repo.rollback(changeset)
     end
   end
 
@@ -375,12 +387,17 @@ defmodule Chathams.Ledger do
     with :ok <- editable(scan),
          {:ok, row} <- fetch_row(scan, row) do
       if row_posts_boxes?(row) do
-        with {:ok, staff} <- fetch_staff(staff_or_sid) do
-          update_row(row, %{staff_sid: staff.sid})
-        end
+        match_row_staff(row, staff_or_sid)
       else
         {:ok, row}
       end
+    end
+  end
+
+  defp match_row_staff(row, staff_or_sid) do
+    case fetch_staff(staff_or_sid) do
+      {:ok, staff} -> update_row(row, %{staff_sid: staff.sid})
+      {:error, _} = error -> error
     end
   end
 
@@ -399,12 +416,20 @@ defmodule Chathams.Ledger do
     with :ok <- editable(scan),
          {:ok, row} <- fetch_row(scan, row) do
       if row_posts_boxes?(row) do
-        with {:ok, staff} <- import_entry(entry) do
-          update_row(row, %{staff_sid: staff.sid, sid: Staff.normalize_sid(entry.sid)})
-        end
+        import_row_staff(row, entry)
       else
         {:ok, row}
       end
+    end
+  end
+
+  defp import_row_staff(row, entry) do
+    case import_entry(entry) do
+      {:ok, staff} ->
+        update_row(row, %{staff_sid: staff.sid, sid: Staff.normalize_sid(entry.sid)})
+
+      {:error, _} = error ->
+        error
     end
   end
 
@@ -421,13 +446,17 @@ defmodule Chathams.Ledger do
     with :ok <- editable(scan),
          {:ok, row} <- fetch_row(scan, row) do
       if row_posts_boxes?(row) do
-        case Accounts.create_staff(staff_attrs(row, attrs)) do
-          {:ok, staff} -> update_row(row, %{staff_sid: staff.sid, sid: staff.sid})
-          {:error, changeset} -> {:error, changeset}
-        end
+        create_row_staff(row, attrs)
       else
         {:ok, row}
       end
+    end
+  end
+
+  defp create_row_staff(row, attrs) do
+    case Accounts.create_staff(staff_attrs(row, attrs)) do
+      {:ok, staff} -> update_row(row, %{staff_sid: staff.sid, sid: staff.sid})
+      {:error, changeset} -> {:error, changeset}
     end
   end
 
@@ -444,26 +473,29 @@ defmodule Chathams.Ledger do
     with :ok <- editable(scan),
          {:ok, duplicate_flag, page} <- fetch_duplicate_flag(scan, duplicate_flag) do
       Repo.transaction(fn ->
-        result =
-          case decision do
-            :exclude ->
-              with {:ok, _page} <- exclude_page(scan, page, :duplicate),
-                   {:ok, flag} <- set_duplicate_decision(duplicate_flag, "exclude") do
-                {:ok, flag}
-              end
-
-            :keep ->
-              with {:ok, _page} <- release_duplicate_page(scan, page),
-                   {:ok, flag} <- set_duplicate_decision(duplicate_flag, "keep") do
-                {:ok, flag}
-              end
-          end
-
-        case result do
-          {:ok, flag} -> flag
-          {:error, reason} -> Repo.rollback(reason)
-        end
+        decide_duplicate_tx(scan, page, decision, duplicate_flag)
       end)
+    end
+  end
+
+  defp decide_duplicate_tx(scan, page, decision, duplicate_flag) do
+    case apply_duplicate_decision(scan, page, decision, duplicate_flag) do
+      {:ok, flag} -> flag
+      {:error, reason} -> Repo.rollback(reason)
+    end
+  end
+
+  defp apply_duplicate_decision(scan, page, :exclude, duplicate_flag) do
+    case exclude_page(scan, page, :duplicate) do
+      {:ok, _page} -> set_duplicate_decision(duplicate_flag, "exclude")
+      {:error, _} = error -> error
+    end
+  end
+
+  defp apply_duplicate_decision(scan, page, :keep, duplicate_flag) do
+    case release_duplicate_page(scan, page) do
+      {:ok, _page} -> set_duplicate_decision(duplicate_flag, "keep")
+      {:error, _} = error -> error
     end
   end
 
@@ -484,27 +516,29 @@ defmodule Chathams.Ledger do
 
     with {:ok, page} <- fetch_page(scan, page),
          {:ok, note} <- exclusion_note(reason, Keyword.get(opts, :note)) do
-      Repo.transaction(fn ->
-        attrs = %{
-          excluded_at: now(),
-          excluded_by_id: actor_id(audit_context),
-          exclusion_reason: to_string(reason),
-          exclusion_note: note
-        }
+      Repo.transaction(fn -> exclude_page_tx(page, reason, note, audit_context) end)
+    end
+  end
 
-        case Repo.update(Page.changeset(page, attrs)) do
-          {:ok, page} ->
-            Audit.log!(audit_context, "app.page_excluded", %{
-              page_id: page.id,
-              reason: to_string(reason)
-            })
+  defp exclude_page_tx(page, reason, note, audit_context) do
+    attrs = %{
+      excluded_at: now(),
+      excluded_by_id: actor_id(audit_context),
+      exclusion_reason: to_string(reason),
+      exclusion_note: note
+    }
 
-            page
+    case Repo.update(Page.changeset(page, attrs)) do
+      {:ok, page} ->
+        Audit.log!(audit_context, "app.page_excluded", %{
+          page_id: page.id,
+          reason: to_string(reason)
+        })
 
-          {:error, changeset} ->
-            Repo.rollback(changeset)
-        end
-      end)
+        page
+
+      {:error, changeset} ->
+        Repo.rollback(changeset)
     end
   end
 
@@ -519,29 +553,32 @@ defmodule Chathams.Ledger do
   def include_page(%Scan{} = scan, %Page{} = page, opts \\ []) do
     audit_context = Keyword.get(opts, :audit_context, AuditLog.system())
 
-    with {:ok, page} <- fetch_page(scan, page) do
-      Repo.transaction(fn ->
-        attrs = %{
-          excluded_at: nil,
-          excluded_by_id: nil,
-          exclusion_reason: nil,
-          exclusion_note: nil
-        }
+    case fetch_page(scan, page) do
+      {:ok, page} -> Repo.transaction(fn -> include_page_tx(page, audit_context) end)
+      {:error, _} = error -> error
+    end
+  end
 
-        case Repo.update(Page.changeset(page, attrs)) do
-          {:ok, page} ->
-            Repo.update_all(
-              from(d in DuplicateFlag, where: d.page_id == ^page.id),
-              set: [decision: nil, updated_at: now()]
-            )
+  defp include_page_tx(page, audit_context) do
+    attrs = %{
+      excluded_at: nil,
+      excluded_by_id: nil,
+      exclusion_reason: nil,
+      exclusion_note: nil
+    }
 
-            Audit.log!(audit_context, "app.page_included", %{page_id: page.id})
-            page
+    case Repo.update(Page.changeset(page, attrs)) do
+      {:ok, page} ->
+        Repo.update_all(
+          from(d in DuplicateFlag, where: d.page_id == ^page.id),
+          set: [decision: nil, updated_at: now()]
+        )
 
-          {:error, changeset} ->
-            Repo.rollback(changeset)
-        end
-      end)
+        Audit.log!(audit_context, "app.page_included", %{page_id: page.id})
+        page
+
+      {:error, changeset} ->
+        Repo.rollback(changeset)
     end
   end
 
@@ -1272,24 +1309,28 @@ defmodule Chathams.Ledger do
         nil ->
           filled?
 
-        amount ->
-          schema = box_schema(box["kind"])
-
-          attrs = %{
-            row_id: row.id,
-            number: box["number"],
-            read_amount: Decimal.new(amount),
-            characters: box["characters"] || [],
-            score: box["score"],
-            cuts: box["cuts"] || []
-          }
-
-          case Repo.insert(schema.changeset(struct(schema), attrs)) do
-            {:ok, _box} -> true
-            {:error, changeset} -> Repo.rollback(changeset)
-          end
+        _amount ->
+          insert_box!(row, box)
       end
     end)
+  end
+
+  defp insert_box!(row, box) do
+    schema = box_schema(box["kind"])
+
+    attrs = %{
+      row_id: row.id,
+      number: box["number"],
+      read_amount: Decimal.new(box["amount"]),
+      characters: box["characters"] || [],
+      score: box["score"],
+      cuts: box["cuts"] || []
+    }
+
+    case Repo.insert(schema.changeset(struct(schema), attrs)) do
+      {:ok, _box} -> true
+      {:error, changeset} -> Repo.rollback(changeset)
+    end
   end
 
   defp box_schema("cash_paid_box"), do: CashPaidBoxRead
@@ -1495,24 +1536,32 @@ defmodule Chathams.Ledger do
     required_share = settings.duplicate_match_share
 
     Enum.each(current_pages, fn page ->
-      current = fingerprint(page.id, :read)
-
-      Enum.each(candidates, fn candidate ->
-        other = candidate.page
-
-        if comparable?(scan, page, other) do
-          earlier = fingerprint(other.id, fingerprint_mode(candidate.scan_status))
-
-          if earlier != [] and length(earlier) >= minimum do
-            share = match_share(earlier, current)
-
-            if share >= required_share do
-              insert_duplicate_flag(page, other, share)
-            end
-          end
-        end
-      end)
+      detect_page_duplicates(scan, page, candidates, minimum, required_share)
     end)
+  end
+
+  defp detect_page_duplicates(scan, page, candidates, minimum, required_share) do
+    current = fingerprint(page.id, :read)
+
+    Enum.each(candidates, fn candidate ->
+      detect_candidate_duplicate(scan, page, candidate, current, minimum, required_share)
+    end)
+  end
+
+  defp detect_candidate_duplicate(scan, page, candidate, current, minimum, required_share) do
+    other = candidate.page
+
+    if comparable?(scan, page, other) do
+      earlier = fingerprint(other.id, fingerprint_mode(candidate.scan_status))
+      flag_duplicate_if_matching(page, other, earlier, current, minimum, required_share)
+    end
+  end
+
+  defp flag_duplicate_if_matching(page, other, earlier, current, minimum, required_share) do
+    if earlier != [] and length(earlier) >= minimum do
+      share = match_share(earlier, current)
+      if share >= required_share, do: insert_duplicate_flag(page, other, share)
+    end
   end
 
   defp duplicate_candidates(:all) do
