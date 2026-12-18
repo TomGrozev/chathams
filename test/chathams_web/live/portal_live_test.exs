@@ -23,7 +23,7 @@ defmodule ChathamsWeb.PortalLiveTest do
 
   describe "signing in" do
     test "a person who is not signed in is sent to the sign-in page", %{conn: conn} do
-      assert {:error, {:redirect, %{to: "/admin/log_in"}}} = live(conn, ~p"/")
+      assert {:error, {:redirect, %{to: "/auth/log_in"}}} = live(conn, ~p"/")
     end
 
     test "a signed-in person whose identity matches no sid sees the not-staff page", %{
@@ -324,7 +324,7 @@ defmodule ChathamsWeb.PortalLiveTest do
   end
 
   # Signs in the way the AD FS callback leaves a person: a Blank user with the
-  # AD FS provider and the sid claim as `external_uid`. `identity: nil` is a
+  # AD FS provider and the sid claim as `external_id`. `identity: nil` is a
   # local password user.
   defp log_in(conn, opts) do
     n = System.unique_integer([:positive])
@@ -343,7 +343,8 @@ defmodule ChathamsWeb.PortalLiveTest do
             email: "person-#{n}@example.com",
             name: "Person #{n}",
             provider: "adfs",
-            external_uid: identity
+            external_uid: identity,
+            external_id: identity
           })
       end
 

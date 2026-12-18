@@ -19,16 +19,14 @@ defmodule Chathams.Reports do
   alias Chathams.Claims
   alias Chathams.Ledger
   alias Chathams.Ledger.{Adjustment, CashCount, Payment, Purchase}
-  alias Chathams.Ledger.Row
+  alias Chathams.PostingRules
   alias Chathams.Reminders
   alias Chathams.Repo
   alias Chathams.Scans
-  alias Chathams.Scans.Page
   alias Chathams.Scans.Scan
   alias Chathams.Settings
 
-  @posted_statuses ~w(posted expired)
-  @posting_review_states ~w(confirmed saved)
+  @posted_statuses PostingRules.posted_statuses()
 
   @doc """
   The admin reports, as `{name, label}` in the order the pages list them.
@@ -169,18 +167,10 @@ defmodule Chathams.Reports do
 
     purchase_totals =
       Repo.all(
-        from pu in Purchase,
-          join: r in Row,
-          on: r.id == pu.row_id,
-          join: p in Page,
-          on: p.id == r.page_id,
-          join: s in Scan,
-          on: s.id == p.scan_id,
-          where: is_nil(p.excluded_at) and s.status in ^@posted_statuses,
-          where: pu.review_state in ^@posting_review_states,
-          where: not is_nil(pu.amount),
+        from([pu, _r, _p, s] in Ledger.counted_purchases_query(),
           group_by: s.collected_on,
           select: {s.collected_on, count(pu.id), sum(pu.amount)}
+        )
       )
       |> Map.new(fn {date, purchases, total} -> {date, %{purchases: purchases, total: total}} end)
 
@@ -213,16 +203,10 @@ defmodule Chathams.Reports do
   @spec payments(Date.t() | nil, Date.t() | nil) :: payment_report()
   def payments(from \\ nil, to \\ nil) do
     payments =
-      from(pay in Payment,
-        left_join: r in Row,
-        on: r.id == pay.row_id,
-        left_join: p in Page,
-        on: p.id == r.page_id,
-        where: is_nil(pay.row_id) or is_nil(p.excluded_at),
-        order_by: [asc: pay.received_on, asc: pay.id],
-        preload: [:staff, :recorded_by]
-      )
+      Ledger.counted_payments_query()
       |> in_date_range(:received_on, from, to)
+      |> order_by([pay], asc: pay.received_on, asc: pay.id)
+      |> preload([pay], [:staff, :recorded_by])
       |> Repo.all()
 
     %{
@@ -388,16 +372,10 @@ defmodule Chathams.Reports do
 
   defp cash_paid_between(previous_counted_on, counted_on) do
     query =
-      from(pay in Payment,
-        left_join: r in Row,
-        on: r.id == pay.row_id,
-        left_join: p in Page,
-        on: p.id == r.page_id,
-        where: pay.method == "cash",
-        where: is_nil(pay.row_id) or is_nil(p.excluded_at),
-        where: pay.received_on <= ^counted_on,
-        select: sum(pay.amount)
-      )
+      Ledger.counted_payments_query()
+      |> where([pay], pay.method == "cash")
+      |> where([pay], pay.received_on <= ^counted_on)
+      |> select([pay], sum(pay.amount))
 
     query =
       if previous_counted_on,

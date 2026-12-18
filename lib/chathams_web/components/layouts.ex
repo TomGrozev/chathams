@@ -54,7 +54,7 @@ defmodule ChathamsWeb.Layouts do
               {label}
             </.link>
           </nav>
-          <.link id="sign-out" href="/admin/log_out" method="delete" class="pt-signout">
+          <.link id="sign-out" href="/auth/log_out" method="delete" class="pt-signout">
             Sign out
           </.link>
         </div>

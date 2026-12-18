@@ -13,7 +13,7 @@ defmodule ChathamsWeb.Portal.HistoryLive do
   import ChathamsWeb.PortalComponents
 
   alias Chathams.Ledger
-  alias Chathams.Ledger.{Adjustment, Payment, Purchase}
+  alias Chathams.Ledger.Purchase
   alias Chathams.Scans
 
   @impl Phoenix.LiveView
@@ -38,7 +38,9 @@ defmodule ChathamsWeb.Portal.HistoryLive do
         aria-labelledby={"#{section_id(entry)}-title"}
       >
         <header class="pt-collection-head">
-          <h2 id={"#{section_id(entry)}-title"} class="pt-section-title">{heading(entry)}</h2>
+          <h2 id={"#{section_id(entry)}-title"} class="pt-section-title">
+            {collection_heading(entry)}
+          </h2>
           <p class="pt-small">{counts(entry)}</p>
         </header>
 
@@ -78,7 +80,7 @@ defmodule ChathamsWeb.Portal.HistoryLive do
               class="pt-line"
             >
               <span class="pt-what">{adjustment_label(adjustment)}</span>
-              <span class="pt-amount">{adjustment_amount(adjustment)}</span>
+              <span class="pt-amount">{balance_text(adjustment.amount)}</span>
             </li>
           </ul>
         </div>
@@ -117,11 +119,7 @@ defmodule ChathamsWeb.Portal.HistoryLive do
     end
   end
 
-  defp section_id(%{collected_on: nil}), do: "collection-open"
-  defp section_id(%{collected_on: date}), do: "collection-#{Date.to_iso8601(date)}"
-
-  defp heading(%{collected_on: nil}), do: "Since the last collection"
-  defp heading(%{collected_on: date}), do: Calendar.strftime(date, "%-d %B %Y")
+  defp section_id(entry), do: "collection-" <> collection_key(entry)
 
   defp counts(entry) do
     [
@@ -135,22 +133,4 @@ defmodule ChathamsWeb.Portal.HistoryLive do
 
   defp count([_one], noun), do: "1 #{noun}"
   defp count(records, noun), do: "#{length(records)} #{noun}s"
-
-  defp payment_label(%Payment{method: "cash", row_id: row_id} = payment) when not is_nil(row_id),
-    do: "Cash on the sheet, " <> date(payment.received_on)
-
-  defp payment_label(%Payment{method: "cash"} = payment),
-    do: "Cash, " <> date(payment.received_on)
-
-  defp payment_label(%Payment{method: "bank_transfer"} = payment),
-    do: "Bank transfer, " <> date(payment.received_on)
-
-  defp adjustment_label(%Adjustment{} = adjustment),
-    do: "#{adjustment.reason}, " <> date(adjustment.entry_date)
-
-  defp adjustment_amount(%Adjustment{amount: amount}) do
-    if Decimal.negative?(amount), do: "Credit " <> money(amount), else: money(amount)
-  end
-
-  defp date(date), do: Calendar.strftime(date, "%-d %B")
 end

@@ -13,11 +13,10 @@ Ready to run in production? Please [check our deployment guides](https://hexdocs
 
 The release image is built from `Dockerfile` and published to
 `ghcr.io/tomgrozev/chathams` by `.github/workflows/publish-image.yml` on a push
-to `master`, on a `v*` tag, or by hand. Build it locally with the Blank path
-dependency as a named build context:
+to `master`, on a `v*` tag, or by hand. Build it locally with:
 
 ```
-docker buildx build --build-context blank=../blank -t chathams .
+docker build -t chathams .
 ```
 
 Run it on a CPU-only host with Postgres reachable through `DATABASE_URL` and a
@@ -49,9 +48,9 @@ The full contract lives in `config/runtime.exs`; the non-obvious parts are:
 - AD FS is optional as a group: leave `ADFS_ISSUER` unset for local password
   sign-in only, or set it with `ADFS_CLIENT_ID` and `ADFS_CLIENT_SECRET`.
   `ADFS_SCOPES` defaults to `openid allatclaims`. The AD FS client's redirect
-  URI is `https://PHX_HOST/admin/auth/adfs/callback`. A person whose sid claim
-  matches a staff sid sees the staff portal at `/`; anyone else signed in sees
-  that they are not set up as staff.
+  URI is `https://PHX_HOST/auth/adfs/callback`. A person whose configured sid
+  claim matches a staff sid sees the staff portal at `/`; anyone else signed in
+  sees that they are not set up as staff.
 - `MAIL_ADAPTER` defaults to `smtp`, which needs `SMTP_RELAY`. `local` keeps
   mail in memory for a staging host.
 - `STORAGE_BACKEND` defaults to `local`, which writes scans under

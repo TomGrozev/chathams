@@ -20,6 +20,7 @@ defmodule Chathams.Reminders do
   alias Chathams.Clock
   alias Chathams.Ledger
   alias Chathams.Mailer
+  alias Chathams.PostingRules
   alias Chathams.Reminders.Email
   alias Chathams.Reminders.Reminder
   alias Chathams.Repo
@@ -320,7 +321,7 @@ defmodule Chathams.Reminders do
 
   defp newest_posted_collection do
     Enum.find_value(Ledger.list_collections(), fn collection ->
-      if Enum.any?(collection.scans, &(&1.status in ["posted", "expired"])),
+      if Enum.any?(collection.scans, &(&1.status in PostingRules.posted_statuses())),
         do: collection.collected_on
     end)
   end

@@ -1,12 +1,6 @@
 # Chathams release image for a CPU-only host.
 #
-# Build context is the chathams repo root. Blank is a path dependency
-# (`../blank` in mix.exs), so supply it as a named build context:
-#
-#   docker buildx build --build-context blank=../blank -t chathams .
-#
-# The workflow in .github/workflows/publish-image.yml does the same after
-# checking blank out at ./blank.
+# Build context is the chathams repo root.
 FROM hexpm/elixir:1.20.3-erlang-28.5.0.5-debian-bookworm-20260824-slim AS build
 
 ENV LANG=C.UTF-8 \
@@ -24,9 +18,6 @@ RUN apt-get update \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-
-# The path dependency resolves from /app to /blank.
-COPY --from=blank . /blank
 
 COPY mix.exs mix.lock ./
 RUN mix deps.get --only prod

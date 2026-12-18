@@ -43,7 +43,8 @@ defmodule ChathamsWeb.Admin.ReportsControllerTest do
         email: "person-#{n}@example.com",
         name: "Person #{n}",
         provider: "adfs",
-        external_uid: staff.sid
+        external_uid: staff.sid,
+        external_id: staff.sid
       })
 
     {:ok, user} = user |> Ecto.Changeset.change(roles: [:member]) |> Repo.update()

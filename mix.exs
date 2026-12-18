@@ -46,7 +46,7 @@ defmodule Chathams.MixProject do
       {:postgrex, ">= 0.0.0"},
       {:phoenix_html, "~> 4.1"},
       {:phoenix_live_reload, "~> 1.2", only: :dev},
-      {:phoenix_live_view, "~> 1.1.0"},
+      {:phoenix_live_view, "~> 1.2.14"},
       {:lazy_html, ">= 0.1.0", only: :test},
       {:phoenix_live_dashboard, "~> 0.8.3"},
       {:esbuild, "~> 0.10", runtime: Mix.env() == :dev},
@@ -71,7 +71,9 @@ defmodule Chathams.MixProject do
       {:bandit, "~> 1.5"},
       {:oban, "~> 2.24"},
       {:aws_signature, "~> 0.4.3"},
-      {:blank, path: "../blank"},
+      {:blank,
+       git: "https://github.com/TomGrozev/blank.git",
+       ref: "88e2496b485cbf24fdb652d5e00ddb8a65f0e10f"},
       {:ueberauth_oidcc, "~> 0.4.2"},
       {:eqrcode, "~> 0.2"},
       {:image, "~> 0.62"},
@@ -105,9 +107,8 @@ defmodule Chathams.MixProject do
         "phx.digest"
       ],
       precommit: [
-        # Blank is a path dependency that warns on compilation. Compiling the
-        # dependencies first keeps their warnings out of the warnings-as-errors
-        # step, which then covers only chathams's own code.
+        # Compiling the dependencies first keeps their warnings out of the
+        # warnings-as-errors step, which then covers only chathams's own code.
         "deps.compile",
         "compile --warnings-as-errors",
         "deps.unlock --unused",

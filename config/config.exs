@@ -18,17 +18,22 @@ config :chathams,
 config :blank,
   endpoint: ChathamsWeb.Endpoint,
   repo: Chathams.Repo,
-  use_local_timezone: true
+  use_local_timezone: true,
+  non_admin_home: "/"
 
 # Blank owns sign-in and the admin gate. `roles` makes Blank accept the admin
-# role; `policy_module` decides who passes the gate, since Blank's default
-# policy denies everyone but a system admin. See
-# `Chathams.Authorization.Policy`.
-config :blank,
-  authorization: [
-    roles: [:admin],
-    policy_module: Chathams.Authorization.Policy
-  ]
+# role, and `admin_roles` lets Chathams admins into the panel. `policy_module`
+# decides who passes the gate, since Blank's default policy denies everyone but
+# a system admin. See `Chathams.Authorization.Policy`.
+config :blank, :authorization,
+  roles: [:admin],
+  admin_roles: [:system_admin, :admin],
+  policy_module: Chathams.Authorization.Policy
+
+# The AD FS provider stores the configured sid claim as Blank's user
+# `external_id`; StaffAuth matches that value to a staff sid. Runtime config
+# replaces the claim name when DIRECTORY_SID_ATTRIBUTE is set.
+config :blank, :identity, external_id_claim: %{adfs: "sAMAccountName"}
 
 # Scan files. Deploy config in config/runtime.exs swaps in S3; the local disk
 # adapter is the default and writes under the mounted volume.

@@ -2,14 +2,13 @@ defmodule ChathamsWeb.StaffAuth do
   @moduledoc """
   LiveView `on_mount` hooks for who may see what once signed in.
 
-  Each hook runs after `{Blank.Plugs.Auth, :ensure_authenticated}`, so
-  `current_user` is set.
+  Each hook runs after Blank has signed the person in, so `current_user` is
+  set.
 
     * `:staff` lets a person in when their identity matches a staff sid, and
       assigns `current_staff`. Anyone else goes to the not-staff page.
     * `:not_staff` keeps staff off the not-staff page.
-    * `:admin` keeps everyone who is not an admin off admin pages. A staff
-      member goes to their portal instead.
+    * `:admin_home` sends Blank's dashboard to this app's admin home.
   """
 
   import Phoenix.Component, only: [assign: 2]
@@ -43,18 +42,6 @@ defmodule ChathamsWeb.StaffAuth do
     end
   end
 
-  def on_mount(:admin, _params, _session, socket) do
-    # Asks the configured Blank policy, so the gate follows it when an admin
-    # role is configured. Until then only `:system_admin` passes.
-    if Blank.Authorization.can?(socket.assigns.current_user, :read, %Blank.Scope{
-         resource_type: :admin_panel
-       }) do
-      {:cont, socket}
-    else
-      {:halt, redirect(socket, to: "/")}
-    end
-  end
-
   def on_mount(:admin_home, _params, _session, socket) do
     # Blank fixes its dashboard at the admin root and offers no hook for app
     # content, so send the landing page to ours. This hook runs for every
@@ -68,10 +55,8 @@ defmodule ChathamsWeb.StaffAuth do
 
   defp staff_for(user), do: user |> identity() |> Accounts.get_staff_by_identity()
 
-  # ponytail: Blank's user has no identity field yet (TomGrozev/blank#38
-  # feature 5). The AD FS provider sets `uid_field` to the sid attribute, so
-  # Blank's `external_uid` carries the sid. Read Blank's identity field when it
-  # lands. A local password user has no identity.
-  defp identity(%User{provider: @adfs_provider, external_uid: uid}), do: uid
+  # Blank stores the configured AD FS claim as `external_id`. A local password
+  # user has no identity.
+  defp identity(%User{provider: @adfs_provider, external_id: external_id}), do: external_id
   defp identity(%User{}), do: nil
 end

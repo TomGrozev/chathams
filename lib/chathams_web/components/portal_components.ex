@@ -8,6 +8,7 @@ defmodule ChathamsWeb.PortalComponents do
   """
   use Phoenix.Component
 
+  alias Chathams.Ledger.{Adjustment, Payment}
   alias Chathams.Money
 
   @doc """
@@ -34,6 +35,38 @@ defmodule ChathamsWeb.PortalComponents do
   @spec purchase_count([term()]) :: String.t()
   def purchase_count([_one]), do: "1 purchase"
   def purchase_count(purchases) when is_list(purchases), do: "#{length(purchases)} purchases"
+
+  @doc "The heading for one collection."
+  @spec collection_heading(map()) :: String.t()
+  def collection_heading(%{collected_on: nil}), do: "Since the last collection"
+  def collection_heading(%{collected_on: date}), do: Calendar.strftime(date, "%-d %B %Y")
+
+  @doc "The stable part of a collection's section id."
+  @spec collection_key(map()) :: String.t()
+  def collection_key(%{collected_on: nil}), do: "open"
+  def collection_key(%{collected_on: date}), do: Date.to_iso8601(date)
+
+  @doc "The label for one payment."
+  @spec payment_label(Payment.t()) :: String.t()
+  def payment_label(%Payment{method: "cash", row_id: row_id} = payment)
+      when not is_nil(row_id),
+      do: "Cash on the sheet, " <> short_date(payment.received_on)
+
+  def payment_label(%Payment{method: "cash"} = payment),
+    do: "Cash, " <> short_date(payment.received_on)
+
+  def payment_label(%Payment{method: "bank_transfer"} = payment),
+    do: "Bank transfer, " <> short_date(payment.received_on)
+
+  @doc "The label for one adjustment."
+  @spec adjustment_label(Adjustment.t()) :: String.t()
+  def adjustment_label(%Adjustment{} = adjustment),
+    do: "#{adjustment.reason}, " <> short_date(adjustment.entry_date)
+
+  @doc "Formats a day and month, or an empty string when the date is nil."
+  @spec short_date(Date.t() | nil) :: String.t()
+  def short_date(nil), do: ""
+  def short_date(date), do: Calendar.strftime(date, "%-d %B")
 
   @doc """
   Pairs each history entry, newest first as `Chathams.Ledger.staff_history/1`
@@ -89,7 +122,7 @@ defmodule ChathamsWeb.PortalComponents do
       </div>
       <div :if={!Decimal.eq?(@adjusted, 0)} class="pt-sum-line" data-role="adjusted">
         <dt>Adjusted</dt>
-        <dd>{signed_amount(@adjusted)}</dd>
+        <dd>{balance_text(@adjusted)}</dd>
       </div>
       <div class="pt-sum-line is-result" data-role="closing">
         <dt>{closing_label(@entry)}</dt>
@@ -145,10 +178,6 @@ defmodule ChathamsWeb.PortalComponents do
 
   defp total(records),
     do: Enum.reduce(records, Decimal.new("0.00"), &Decimal.add(&1.amount, &2))
-
-  defp signed_amount(amount) do
-    if Decimal.negative?(amount), do: Money.balance(amount), else: "+" <> Money.format(amount)
-  end
 
   defp closing_label(%{collected_on: nil}), do: "Balance now"
   defp closing_label(%{}), do: "Balance after"

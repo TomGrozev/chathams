@@ -10,10 +10,17 @@ defmodule ChathamsWeb.StatementComponents do
   use Phoenix.Component
 
   import ChathamsWeb.PortalComponents,
-    only: [balance_text: 1, collection_sum: 1, money: 1, with_brought_forward: 1]
-
-  alias Chathams.Ledger.{Adjustment, Payment}
-  alias Chathams.Money
+    only: [
+      adjustment_label: 1,
+      balance_text: 1,
+      collection_heading: 1,
+      collection_key: 1,
+      collection_sum: 1,
+      money: 1,
+      payment_label: 1,
+      short_date: 1,
+      with_brought_forward: 1
+    ]
 
   @doc """
   Renders a staff statement.
@@ -33,14 +40,14 @@ defmodule ChathamsWeb.StatementComponents do
 
     <section
       :for={{entry, brought_forward} <- @entries}
-      id={"#{@id_prefix}-#{section_suffix(entry)}"}
+      id={"#{@id_prefix}-#{collection_key(entry)}"}
       class="pt-card pt-collection pt-rise"
-      aria-labelledby={"#{@id_prefix}-#{section_suffix(entry)}-title"}
+      aria-labelledby={"#{@id_prefix}-#{collection_key(entry)}-title"}
       {@rest}
     >
       <header class="pt-collection-head">
-        <h2 id={"#{@id_prefix}-#{section_suffix(entry)}-title"} class="pt-section-title">
-          {heading(entry)}
+        <h2 id={"#{@id_prefix}-#{collection_key(entry)}-title"} class="pt-section-title">
+          {collection_heading(entry)}
         </h2>
       </header>
 
@@ -71,7 +78,7 @@ defmodule ChathamsWeb.StatementComponents do
         <ul class="pt-lines">
           <li :for={adjustment <- entry.adjustments} class="pt-line">
             <span class="pt-what">{adjustment_label(adjustment)}</span>
-            <span class="pt-amount">{Money.balance(adjustment.amount)}</span>
+            <span class="pt-amount">{balance_text(adjustment.amount)}</span>
           </li>
         </ul>
       </div>
@@ -81,7 +88,7 @@ defmodule ChathamsWeb.StatementComponents do
         <ul class="pt-lines">
           <li :for={claim <- entry.claims} class="pt-line">
             <span class="pt-what">
-              Bank transfer, {date(claim.paid_on)}
+              Bank transfer, {short_date(claim.paid_on)}
               <span class="pt-chip">{status_label(claim.status)}</span>
             </span>
             <span class="pt-amount">{money(claim.amount)}</span>
@@ -97,7 +104,7 @@ defmodule ChathamsWeb.StatementComponents do
         <ul class="pt-lines">
           <li :for={reminder <- entry.reminders} class="pt-line">
             <span class="pt-what">
-              Reminder, {date(reminder.sent_on)}
+              Reminder, {short_date(reminder.sent_on)}
               <span class="pt-chip">{level_label(reminder.level)}</span>
             </span>
             <span class="pt-amount">{balance_text(reminder.balance)}</span>
@@ -110,24 +117,6 @@ defmodule ChathamsWeb.StatementComponents do
     """
   end
 
-  defp section_suffix(%{collected_on: nil}), do: "open"
-  defp section_suffix(%{collected_on: date}), do: Date.to_iso8601(date)
-
-  defp heading(%{collected_on: nil}), do: "Since the last collection"
-  defp heading(%{collected_on: date}), do: Calendar.strftime(date, "%-d %B %Y")
-
-  defp payment_label(%Payment{method: "cash", row_id: row_id} = payment) when not is_nil(row_id),
-    do: "Cash on the sheet, " <> date(payment.received_on)
-
-  defp payment_label(%Payment{method: "cash"} = payment),
-    do: "Cash, " <> date(payment.received_on)
-
-  defp payment_label(%Payment{method: "bank_transfer"} = payment),
-    do: "Bank transfer, " <> date(payment.received_on)
-
-  defp adjustment_label(%Adjustment{} = adjustment),
-    do: "#{adjustment.reason}, " <> date(adjustment.entry_date)
-
   defp status_label("pending"), do: "Pending"
   defp status_label("confirmed"), do: "Confirmed"
   defp status_label("rejected"), do: "Rejected"
@@ -136,7 +125,4 @@ defmodule ChathamsWeb.StatementComponents do
 
   defp level_label(:firm), do: "Firm"
   defp level_label(_level), do: "Normal"
-
-  defp date(nil), do: ""
-  defp date(date), do: Calendar.strftime(date, "%-d %B")
 end

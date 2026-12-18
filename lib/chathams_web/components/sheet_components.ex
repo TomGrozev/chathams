@@ -6,7 +6,8 @@ defmodule ChathamsWeb.SheetComponents do
   view and the scan reader share one source of truth.
   """
 
-  use ChathamsWeb, :html
+  use Phoenix.Component
+  import Phoenix.HTML, only: [raw: 1]
 
   alias Chathams.Sheet.Template
 

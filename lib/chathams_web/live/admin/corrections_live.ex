@@ -13,15 +13,9 @@ defmodule ChathamsWeb.Admin.CorrectionsLive do
 
   alias Chathams.Ledger
   alias Chathams.Money
+  alias Chathams.PostingRules
   alias Chathams.Scans
   alias Chathams.Scans.Scan
-
-  @reasons %{
-    "duplicate" => :duplicate,
-    "blank_page" => :blank_page,
-    "unreadable" => :unreadable,
-    "other" => :other
-  }
 
   @impl Phoenix.LiveView
   def mount(_params, _session, socket) do
@@ -89,28 +83,12 @@ defmodule ChathamsWeb.Admin.CorrectionsLive do
 
   def handle_event("exclude", params, socket) do
     page = find_page(socket.assigns.pages, params["page_id"])
-    reason = Map.get(@reasons, params["reason"])
 
-    if page && reason do
-      case Ledger.exclude_page(socket.assigns.scan, page, reason,
-             note: params["note"],
-             audit_context: socket.assigns.audit_context
-           ) do
-        {:ok, _page} ->
-          {:noreply,
-           socket
-           |> load()
-           |> assign(:error, nil)
-           |> put_flash(:info, "Page excluded.")}
-
-        {:error, :note_required} ->
-          {:noreply, assign(socket, :error, "A note is required for any other reason.")}
-
-        {:error, %Ecto.Changeset{} = changeset} ->
-          {:noreply, assign(socket, :error, changeset_message(changeset))}
-      end
+    with %{} = page <- page,
+         {:ok, reason} <- PostingRules.parse_exclusion_reason(params["reason"]) do
+      exclude(socket, page, reason, params["note"])
     else
-      {:noreply, assign(socket, :error, "Choose a page and a reason.")}
+      _missing -> {:noreply, assign(socket, :error, "Choose a page and a reason.")}
     end
   end
 
@@ -139,6 +117,26 @@ defmodule ChathamsWeb.Admin.CorrectionsLive do
       end
     else
       {:noreply, assign(socket, :error, "That page was not found on this scan.")}
+    end
+  end
+
+  defp exclude(socket, page, reason, note) do
+    case Ledger.exclude_page(socket.assigns.scan, page, reason,
+           note: note,
+           audit_context: socket.assigns.audit_context
+         ) do
+      {:ok, _page} ->
+        {:noreply,
+         socket
+         |> load()
+         |> assign(:error, nil)
+         |> put_flash(:info, "Page excluded.")}
+
+      {:error, :note_required} ->
+        {:noreply, assign(socket, :error, "A note is required for any other reason.")}
+
+      {:error, %Ecto.Changeset{} = changeset} ->
+        {:noreply, assign(socket, :error, changeset_message(changeset))}
     end
   end
 
@@ -361,10 +359,9 @@ defmodule ChathamsWeb.Admin.CorrectionsLive do
         <label for="exclude-reason" class="flex flex-col gap-1 text-sm">
           Reason
           <select id="exclude-reason" name="reason" class="select select-bordered select-sm">
-            <option value="duplicate">Duplicate</option>
-            <option value="blank_page">Blank page</option>
-            <option value="unreadable">Unreadable</option>
-            <option value="other">Other</option>
+            <option :for={{label, value} <- PostingRules.exclusion_options()} value={value}>
+              {label}
+            </option>
           </select>
         </label>
         <label for="exclude-note" class="flex flex-col gap-1 text-sm">

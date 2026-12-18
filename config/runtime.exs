@@ -103,14 +103,12 @@ if config_env() == :prod do
   # password sign-in only. When ADFS_ISSUER is set, ADFS_CLIENT_ID and
   # ADFS_CLIENT_SECRET are required. ADFS_SCOPES defaults to
   # "openid allatclaims" (issue #13), which puts the sid claim in the ID token.
-  # uid_field follows the Directory sid attribute, so Blank stores the sid as
-  # the user's external_uid and ChathamsWeb.StaffAuth matches it to a staff
-  # sid. The provider key :adfs is the provider ChathamsWeb.StaffAuth reads.
-  # AD FS advertises no PKCE methods, so the override turns S256 on.
-  # ponytail: issue #13 decides a form_post callback, but Blank's callback
-  # route takes GET only (TomGrozev/blank#38), so this uses the default query
-  # response. Add `authorization_params: %{response_mode: "form_post"}` and
-  # `callback_methods: ["POST"]` once Blank accepts a POST callback.
+  # The same sid attribute feeds the Directory and Blank's identity field, so
+  # Blank stores the sid claim as the user's external_id and
+  # ChathamsWeb.StaffAuth matches it to a staff sid. The provider key :adfs is
+  # the provider ChathamsWeb.StaffAuth reads. AD FS advertises no PKCE methods,
+  # so the override turns S256 on. The callback accepts form_post as well as
+  # the default query response.
   case System.get_env("ADFS_ISSUER") do
     blank when blank in [nil, ""] ->
       :ok
@@ -128,18 +126,20 @@ if config_env() == :prod do
         }
       ]
 
+      config :blank, :identity, external_id_claim: %{adfs: sid_attribute}
+
       config :ueberauth, Ueberauth,
+        base_path: "/auth",
         providers: [
           adfs:
             {Ueberauth.Strategy.Oidcc,
              issuer: :adfs,
              client_id: required_env.("ADFS_CLIENT_ID"),
              client_secret: required_env.("ADFS_CLIENT_SECRET"),
-             uid_field: sid_attribute,
              scopes:
                optional_env.("ADFS_SCOPES", "openid allatclaims")
                |> String.split(~r/\s+/, trim: true),
-             callback_path: "/admin/auth/adfs/callback"}
+             callback_methods: ["GET", "POST"]}
         ]
   end
 

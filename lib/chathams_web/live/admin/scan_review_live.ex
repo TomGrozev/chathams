@@ -16,10 +16,12 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
   alias Chathams.Ledger
   alias Chathams.Ledger.{CashPaidBoxRead, Flag, Purchase}
   alias Chathams.Money
+  alias Chathams.PostingRules
   alias Chathams.Scans
   alias Chathams.Settings
   alias Chathams.Sheet.Template
-  alias Chathams.Storage
+
+  import Chathams.PostingRules, only: [is_posting_review_state: 1]
 
   on_mount {__MODULE__, :active_link}
 
@@ -67,13 +69,6 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
     }
   ]
 
-  @exclusion_reasons [
-    {"Duplicate", "duplicate"},
-    {"Blank page", "blank_page"},
-    {"Unreadable", "unreadable"},
-    {"Other", "other"}
-  ]
-
   @impl Phoenix.LiveView
   def mount(%{"id" => id}, _session, socket) do
     scan = Scans.get_scan_for_review!(String.to_integer(id))
@@ -117,7 +112,7 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
         group_left: flag && group_left(assigns.flags, flag.kind),
         match: dup_match,
         threshold: Settings.get(:review_threshold),
-        reasons: @exclusion_reasons,
+        reasons: PostingRules.exclusion_options(),
         compare_ref: compare_ref(assigns.flags, assigns.page_number),
         price_count: Template.price_box_count(),
         cash_count: Template.cash_paid_box_count()
@@ -251,7 +246,9 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
               </button>
             </div>
             <div :if={page.excluded_at} id={"page-excluded-#{page.number}"} class="rv-note-bar">
-              <span class="rv-chip is-grey">Excluded: {reason_label(page.exclusion_reason)}</span>
+              <span class="rv-chip is-grey">
+                Excluded: {PostingRules.exclusion_label(page.exclusion_reason)}
+              </span>
               <span>
                 {if page.exclusion_note, do: "#{page.exclusion_note}. "}Nothing on this page changes a balance.
               </span>
@@ -318,8 +315,7 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
                   <span
                     :for={n <- 1..(@price_count + @cash_count)}
                     class={["rv-box is-blank", n == @price_count + 1 && "is-cash-start"]}
-                  >
-                  </span>
+                  ></span>
                 </div>
                 <div :if={!blank_row?(row, boxes)} class="rv-grid">
                   <button
@@ -590,7 +586,7 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
         page: page,
         row: row,
         box: box,
-        crop: crop(page, row, box),
+        crop: crop(assigns.scan, page, row, box),
         glyphs: glyphs(box)
       )
 
@@ -932,21 +928,25 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
 
   def handle_event("exclude_page", %{"exclusion" => params}, socket) do
     page = find_page(socket.assigns.pages, params["page"])
-    reason = String.to_existing_atom(params["reason"])
     note = if params["note"] == "", do: nil, else: params["note"]
     opts = [note: note, audit_context: socket.assigns.audit_context]
 
-    case Ledger.exclude_page(socket.assigns.scan, page, reason, opts) do
-      {:ok, _page} ->
-        {:noreply, socket |> assign(exclude: nil) |> load() |> advance()}
+    with %{} = page <- page,
+         {:ok, reason} <- PostingRules.parse_exclusion_reason(params["reason"]) do
+      case Ledger.exclude_page(socket.assigns.scan, page, reason, opts) do
+        {:ok, _page} ->
+          {:noreply, socket |> assign(exclude: nil) |> load() |> advance()}
 
-      {:error, :note_required} ->
-        errors = [note: {"Describe the reason.", []}]
+        {:error, :note_required} ->
+          errors = [note: {"Describe the reason.", []}]
 
-        {:noreply,
-         assign(socket,
-           exclude: to_form(params, as: :exclusion, errors: errors, action: :validate)
-         )}
+          {:noreply,
+           assign(socket,
+             exclude: to_form(params, as: :exclusion, errors: errors, action: :validate)
+           )}
+      end
+    else
+      _missing -> {:noreply, assign(socket, exclude: nil)}
     end
   end
 
@@ -1228,23 +1228,17 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
 
   ## Crops
 
-  defp crop(%{read: read, number: _} = _page, row, box) when is_map(read) do
-    kind = if match?(%Purchase{}, box), do: "price_box", else: "cash_paid_box"
+  defp crop(scan, page, row, box) do
+    kind = if match?(%Purchase{}, box), do: :price_box, else: :cash_paid_box
 
-    with %{} = row_read <- Enum.find(read["rows"] || [], &(&1["number"] == row.number)),
-         %{"crop_key" => key} when is_binary(key) <-
-           Enum.find(
-             row_read["boxes"] || [],
-             &(&1["kind"] == kind and &1["number"] == box.number)
-           ),
-         {:ok, bytes} <- Storage.get(key) do
-      %{src: "data:image/png;base64," <> Base.encode64(bytes), width: png_width(bytes)}
-    else
-      _missing -> nil
+    case Scans.box_crop(scan, page.number, row.number, kind, box.number) do
+      {:ok, bytes} ->
+        %{src: "data:image/png;base64," <> Base.encode64(bytes), width: png_width(bytes)}
+
+      _missing ->
+        nil
     end
   end
-
-  defp crop(_page, _row, _box), do: nil
 
   defp png_width(<<_sig::binary-8, _len::32, "IHDR", width::32, _rest::binary>>) when width > 0,
     do: width
@@ -1253,8 +1247,9 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
 
   ## Text
 
-  defp base_amount(%{review_state: state, amount: amount}) when state in ~w(confirmed saved),
-    do: amount
+  defp base_amount(%{review_state: state, amount: amount})
+       when is_posting_review_state(state),
+       do: amount
 
   defp base_amount(%{read_amount: read}), do: read
 
@@ -1488,10 +1483,6 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
       0 -> "Done"
       n -> "#{n} to check"
     end
-  end
-
-  defp reason_label(reason) do
-    Enum.find_value(@exclusion_reasons, reason, fn {label, value} -> value == reason && label end)
   end
 
   defp person(%{name: name}) when is_binary(name) and name != "", do: name

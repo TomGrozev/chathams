@@ -15,6 +15,7 @@ defmodule Chathams.Scans do
 
   alias Blank.Audit.AuditLog
   alias Chathams.Clock
+  alias Chathams.PostingRules
   alias Chathams.Repo
   alias Chathams.Scan.{BoxRead, CellRead, PageRead, RowRead}
   alias Chathams.Scans.{Page, Scan}
@@ -23,7 +24,7 @@ defmodule Chathams.Scans do
   alias Chathams.Storage
 
   @topic "scans"
-  @posted_statuses ~w(posted expired)
+  @posted_statuses PostingRules.posted_statuses()
 
   @doc """
   Subscribes the caller to scan changes, so a page can re-read the list when a
@@ -265,7 +266,23 @@ defmodule Chathams.Scans do
   @spec price_box_crop(Scan.t(), pos_integer(), pos_integer(), pos_integer()) ::
           {:ok, binary()} | {:error, term()}
   def price_box_crop(%Scan{} = scan, page_number, row_number, box_number) do
-    Storage.get(box_key(scan, page_number, row_number, :price_box, box_number))
+    box_crop(scan, page_number, row_number, :price_box, box_number)
+  end
+
+  @doc """
+  Reads the stored image of one price or cash paid box.
+
+  This is the one crop lookup for the portal and the review screen.
+  """
+  @spec box_crop(
+          Scan.t(),
+          pos_integer(),
+          pos_integer(),
+          :price_box | :cash_paid_box,
+          pos_integer()
+        ) :: {:ok, binary()} | {:error, term()}
+  def box_crop(%Scan{} = scan, page_number, row_number, kind, box_number) do
+    Storage.get(box_key(scan, page_number, row_number, kind, box_number))
   end
 
   @doc false

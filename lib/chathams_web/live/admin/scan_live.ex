@@ -265,7 +265,7 @@ defmodule ChathamsWeb.Admin.ScanLive do
         </div>
 
         <div
-          :if={@scan.status not in ["posted", "expired"]}
+          :if={not Ledger.posted?(@scan)}
           id="scan-actions"
           class="mt-4 flex gap-2"
         >

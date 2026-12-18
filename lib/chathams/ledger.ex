@@ -49,14 +49,17 @@ defmodule Chathams.Ledger do
   }
 
   alias Chathams.Clock
+  alias Chathams.PostingRules
   alias Chathams.Repo
   alias Chathams.Scans.{Page, Scan}
   alias Chathams.Settings
 
-  @posted_statuses ~w(posted expired)
+  import Chathams.PostingRules, only: [is_exclusion_reason: 1, is_posted_status: 1]
+
+  @posted_statuses PostingRules.posted_statuses()
   @readable_statuses ~w(in_review posted expired)
   @open_review_states ~w(open unreadable)
-  @posting_review_states ~w(confirmed saved)
+  @posting_review_states PostingRules.posting_review_states()
 
   @typedoc """
   A price box read or a cash paid box read, as the admin sees it in review.
@@ -73,7 +76,7 @@ defmodule Chathams.Ledger do
   Why an admin excluded a page: `:duplicate`, `:blank_page`, `:unreadable`, or
   `:other`, which also requires a note.
   """
-  @type exclusion_reason :: :duplicate | :blank_page | :unreadable | :other
+  @type exclusion_reason :: PostingRules.exclusion_reason()
 
   @typedoc """
   Options for `exclude_page/4`, `include_page/3` and `decide_duplicate/4`.
@@ -530,7 +533,7 @@ defmodule Chathams.Ledger do
   @spec exclude_page(Scan.t(), Page.t(), exclusion_reason(), exclusion_opts()) ::
           {:ok, Page.t()} | {:error, exclusion_error()}
   def exclude_page(%Scan{} = scan, %Page{} = page, reason, opts \\ [])
-      when reason in [:duplicate, :blank_page, :unreadable, :other] do
+      when is_exclusion_reason(reason) do
     audit_context = Keyword.get(opts, :audit_context, AuditLog.system())
 
     with {:ok, page} <- fetch_page(scan, page),
@@ -634,7 +637,7 @@ defmodule Chathams.Ledger do
   # writes all of a page's payments or none. Post also accepts a box it never
   # flagged at its read amount, so an inclusion does the same for the page.
   defp restore_posted_page!(%Scan{status: status} = scan, page, audit_context)
-       when status in @posted_statuses do
+       when is_posted_status(status) do
     unless payments_for_page?(page) do
       confirm_page_open_boxes!(page)
       insert_cash_payments!(scan, audit_context, page.id)
@@ -744,33 +747,17 @@ defmodule Chathams.Ledger do
     dates = list_collections() |> Enum.map(& &1.collected_on) |> Enum.sort(Date)
 
     purchases =
-      Repo.all(
-        from(pu in Purchase,
-          join: r in Row,
-          on: r.id == pu.row_id,
-          join: p in Page,
-          on: p.id == r.page_id,
-          join: s in Scan,
-          on: s.id == p.scan_id,
-          where: r.staff_sid == ^sid and is_nil(p.excluded_at),
-          where: s.status in ^@posted_statuses and pu.review_state in ^@posting_review_states,
-          where: not is_nil(pu.amount),
-          order_by: [s.collected_on, s.id, p.number, r.number, pu.number],
-          preload: [row: {r, page: {p, scan: s}}]
-        )
-      )
+      counted_purchases_query()
+      |> where([pu, r], r.staff_sid == ^sid)
+      |> order_by([pu, r, p, s], [s.collected_on, s.id, p.number, r.number, pu.number])
+      |> preload([_pu, r, p, s], row: {r, page: {p, scan: s}})
+      |> Repo.all()
 
     payments =
-      Repo.all(
-        from(pay in Payment,
-          left_join: r in Row,
-          on: r.id == pay.row_id,
-          left_join: p in Page,
-          on: p.id == r.page_id,
-          where: pay.staff_sid == ^sid and (is_nil(pay.row_id) or is_nil(p.excluded_at)),
-          order_by: [pay.received_on, pay.id]
-        )
-      )
+      counted_payments_query()
+      |> where([pay], pay.staff_sid == ^sid)
+      |> order_by([pay], [pay.received_on, pay.id])
+      |> Repo.all()
 
     adjustments =
       Repo.all(from(a in Adjustment, where: a.staff_sid == ^sid, order_by: [a.entry_date, a.id]))
@@ -1090,15 +1077,6 @@ defmodule Chathams.Ledger do
   """
   @spec list_collections() :: [Collection.t()]
   def list_collections do
-    dates =
-      Repo.all(
-        from s in Scan,
-          where: s.status in ^@readable_statuses,
-          distinct: true,
-          select: s.collected_on,
-          order_by: [desc: s.collected_on]
-      )
-
     scans =
       Repo.all(
         from s in Scan,
@@ -1107,13 +1085,12 @@ defmodule Chathams.Ledger do
       )
 
     scans_by_date = Enum.group_by(scans, & &1.collected_on)
+    dates = scans_by_date |> Map.keys() |> Enum.sort({:desc, Date})
 
-    dates
-    |> Enum.with_index()
-    |> Enum.map(fn {date, index} ->
+    Enum.map(dates, fn date ->
       %Collection{
         collected_on: date,
-        period: %Period{from: Enum.at(dates, index + 1), through: date},
+        period: period_from_dates(dates, date),
         scans: Map.get(scans_by_date, date, [])
       }
     end)
@@ -1127,14 +1104,12 @@ defmodule Chathams.Ledger do
   """
   @spec period_for(Date.t()) :: Period.t()
   def period_for(%Date{} = collected_on) do
-    previous =
-      Repo.one(
-        from s in Scan,
-          where: s.status in ^@readable_statuses,
-          where: s.collected_on < ^collected_on,
-          select: max(s.collected_on)
-      )
+    dates = list_collections() |> Enum.map(& &1.collected_on)
+    period_from_dates(dates, collected_on)
+  end
 
+  defp period_from_dates(dates, collected_on) do
+    previous = Enum.find(dates, &(Date.compare(&1, collected_on) == :lt))
     %Period{from: previous, through: collected_on}
   end
 
@@ -2227,21 +2202,39 @@ defmodule Chathams.Ledger do
 
   ## Balance query
 
+  @doc false
+  @spec counted_purchases_query() :: Ecto.Query.t()
+  def counted_purchases_query do
+    from(pu in Purchase,
+      join: r in Row,
+      on: r.id == pu.row_id,
+      join: p in Page,
+      on: p.id == r.page_id,
+      join: s in Scan,
+      on: s.id == p.scan_id,
+      where: is_nil(p.excluded_at) and s.status in ^@posted_statuses,
+      where: pu.review_state in ^@posting_review_states,
+      where: not is_nil(pu.amount) and not is_nil(r.staff_sid)
+    )
+  end
+
+  @doc false
+  @spec counted_payments_query() :: Ecto.Query.t()
+  def counted_payments_query do
+    from(pay in Payment,
+      left_join: r in Row,
+      on: r.id == pay.row_id,
+      left_join: p in Page,
+      on: p.id == r.page_id,
+      where: is_nil(pay.row_id) or is_nil(p.excluded_at)
+    )
+  end
+
   defp purchases_total_query(as_of) do
     query =
-      from(pu in Purchase,
-        join: r in Row,
-        on: r.id == pu.row_id,
-        join: p in Page,
-        on: p.id == r.page_id,
-        join: s in Scan,
-        on: s.id == p.scan_id,
-        where: is_nil(p.excluded_at) and s.status in ^@posted_statuses,
-        where: pu.review_state in ^@posting_review_states,
-        where: not is_nil(pu.amount) and not is_nil(r.staff_sid),
-        group_by: r.staff_sid,
-        select: %{staff_sid: r.staff_sid, amount: sum(pu.amount), direction: 1}
-      )
+      counted_purchases_query()
+      |> group_by([pu, r], r.staff_sid)
+      |> select([pu, r], %{staff_sid: r.staff_sid, amount: sum(pu.amount), direction: 1})
 
     if as_of do
       where(query, [pu, r, p, s], s.collected_on <= ^as_of)
@@ -2252,15 +2245,9 @@ defmodule Chathams.Ledger do
 
   defp payments_total_query(as_of) do
     query =
-      from(pay in Payment,
-        left_join: r in Row,
-        on: r.id == pay.row_id,
-        left_join: p in Page,
-        on: p.id == r.page_id,
-        where: is_nil(pay.row_id) or is_nil(p.excluded_at),
-        group_by: pay.staff_sid,
-        select: %{staff_sid: pay.staff_sid, amount: sum(pay.amount), direction: -1}
-      )
+      counted_payments_query()
+      |> group_by([pay], pay.staff_sid)
+      |> select([pay], %{staff_sid: pay.staff_sid, amount: sum(pay.amount), direction: -1})
 
     if as_of do
       where(query, [pay], pay.received_on <= ^as_of)
