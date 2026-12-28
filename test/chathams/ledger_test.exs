@@ -852,16 +852,9 @@ defmodule Chathams.LedgerTest do
       assert [newest, oldest] = Ledger.list_collections()
 
       assert newest.collected_on == ~D[2026-10-15]
-
-      assert newest.period == %Chathams.Ledger.Period{
-               from: ~D[2026-10-01],
-               through: ~D[2026-10-15]
-             }
-
       assert length(newest.scans) == 2
 
       assert oldest.collected_on == ~D[2026-10-01]
-      assert oldest.period == %Chathams.Ledger.Period{from: nil, through: ~D[2026-10-01]}
       assert length(oldest.scans) == 1
 
       assert Ledger.period_for(~D[2026-10-15]) ==

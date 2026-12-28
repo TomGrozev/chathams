@@ -1070,10 +1070,10 @@ defmodule Chathams.Ledger do
   end
 
   @doc """
-  Returns every collection, newest first, with its derived period and scans.
+  Returns every collection, newest first, with its scans.
 
   Scans with the same `collected_on` form one collection. Collections are
-  derived, never stored, so an upload out of order recomputes the periods.
+  derived, never stored.
   """
   @spec list_collections() :: [Collection.t()]
   def list_collections do
@@ -1090,7 +1090,6 @@ defmodule Chathams.Ledger do
     Enum.map(dates, fn date ->
       %Collection{
         collected_on: date,
-        period: period_from_dates(dates, date),
         scans: Map.get(scans_by_date, date, [])
       }
     end)
@@ -1104,12 +1103,13 @@ defmodule Chathams.Ledger do
   """
   @spec period_for(Date.t()) :: Period.t()
   def period_for(%Date{} = collected_on) do
-    dates = list_collections() |> Enum.map(& &1.collected_on)
-    period_from_dates(dates, collected_on)
-  end
+    previous =
+      Repo.one(
+        from s in Scan,
+          where: s.status in ^@readable_statuses and s.collected_on < ^collected_on,
+          select: max(s.collected_on)
+      )
 
-  defp period_from_dates(dates, collected_on) do
-    previous = Enum.find(dates, &(Date.compare(&1, collected_on) == :lt))
     %Period{from: previous, through: collected_on}
   end
 
