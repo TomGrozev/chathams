@@ -174,19 +174,6 @@ defmodule Chathams.Reminders do
   end
 
   @doc """
-  Returns the most recent date on or before `date` that the schedule makes due.
-
-  This is the day a missed run is made up on: only the latest due day is sent,
-  so an outage never produces a backlog of old reminders.
-  """
-  @spec latest_due_date(Date.t(), Settings.Setting.t()) :: Date.t()
-  def latest_due_date(%Date{} = date, settings \\ Settings.get()) do
-    date
-    |> window(-1, 7 * settings.reminder_interval_weeks)
-    |> Enum.find(&due?(&1, settings))
-  end
-
-  @doc """
   Returns the first date after `date` that the schedule makes due.
   """
   @spec next_due_date(Date.t(), Settings.Setting.t()) :: Date.t()

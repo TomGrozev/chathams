@@ -9,6 +9,7 @@ defmodule Chathams.RemindersTest do
   import Chathams.ClaimsFixtures
   import Chathams.LedgerFixtures
   import Chathams.ScansFixtures
+  import ExUnit.CaptureLog
   import Swoosh.TestAssertions
 
   alias Chathams.Accounts
@@ -82,7 +83,7 @@ defmodule Chathams.RemindersTest do
       on_exit(fn -> Application.put_env(:chathams, Chathams.Mailer, original) end)
 
       today(~D[2026-11-09])
-      assert :ok = perform_job(Worker, %{})
+      assert :ok = run_daily()
       assert [%{sent_on: ~D[2026-11-09]}] = Reminders.list_reminders(first)
 
       assert_email_sent(fn email ->
@@ -99,13 +100,13 @@ defmodule Chathams.RemindersTest do
         Keyword.put(original || [], :adapter, DeliveryStub)
       )
 
-      assert {:error, {:delivery_failed, [sid]}} = perform_job(Worker, %{})
+      assert {:error, {:delivery_failed, [sid]}} = run_daily()
       assert sid == second.sid
       assert Reminders.list_reminders(second) == []
       assert length(Reminders.list_reminders(first)) == 1
 
       Application.put_env(:chathams, Chathams.Mailer, original)
-      assert :ok = perform_job(Worker, %{})
+      assert :ok = run_daily()
 
       assert_email_sent(fn email ->
         email.to == [{"Grace Hopper", "grace@example.com"}]
@@ -113,6 +114,10 @@ defmodule Chathams.RemindersTest do
 
       assert [%{sent_on: ~D[2026-11-09]}] = Reminders.list_reminders(second)
       assert length(Reminders.list_reminders(first)) == 1
+    end
+
+    test "backoff reads the Oban job and waits one hour" do
+      assert Worker.backoff(build_job(Worker, %{})) == 3600
     end
   end
 
@@ -148,7 +153,7 @@ defmodule Chathams.RemindersTest do
       claim_fixture(staff, %{amount: "2.00", paid_on: ~D[2026-11-01]})
 
       today(~D[2026-11-09])
-      assert :ok = perform_job(Worker, %{})
+      assert :ok = run_daily()
 
       assert_email_sent(fn email ->
         assert email.to == [{"Ada Lovelace", "ada@example.com"}]
@@ -166,7 +171,7 @@ defmodule Chathams.RemindersTest do
       assert Decimal.equal?(reminder.amount_due, Decimal.new("10.40"))
       assert Decimal.equal?(reminder.balance, Decimal.new("12.40"))
 
-      assert :ok = perform_job(Worker, %{})
+      assert :ok = run_daily()
       assert_no_email_sent()
       assert Repo.aggregate(Reminder, :count) == 1
     end
@@ -176,7 +181,7 @@ defmodule Chathams.RemindersTest do
       posted_scan(staff, "20.00", %{collected_on: ~D[2026-11-01]})
 
       today(~D[2026-11-09])
-      assert :ok = perform_job(Worker, %{})
+      assert :ok = run_daily()
       assert Repo.aggregate(Reminder, :count) == 1
       assert_enqueued(worker: Worker, args: %{"due_on" => "2026-11-16"})
 
@@ -200,9 +205,99 @@ defmodule Chathams.RemindersTest do
       posted_scan(staff, "20.00")
 
       today(~D[2026-11-10])
-      assert :ok = perform_job(Worker, %{})
+      assert :ok = run_daily()
 
       assert_no_email_sent()
+    end
+
+    test "sends nothing when the current schedule no longer makes the queued due day due" do
+      staff = staff_fixture(%{email: "ada@example.com", not_in_directory: false})
+      posted_scan(staff, "20.00", %{collected_on: ~D[2026-11-01]})
+
+      # The job was queued for Monday under the old schedule; the admin has
+      # since moved reminders to Tuesday.
+      settings(reminder_weekday: 2, reminder_interval_weeks: 1)
+      today(~D[2026-11-10])
+
+      assert :ok = perform_job(Worker, %{"due_on" => "2026-11-09"})
+
+      assert_no_email_sent()
+      assert Repo.aggregate(Reminder, :count) == 0
+    end
+
+    test "sends nothing when a newer due day has come" do
+      staff = staff_fixture(%{email: "ada@example.com", not_in_directory: false})
+      posted_scan(staff, "20.00", %{collected_on: ~D[2026-11-01]})
+
+      today(~D[2026-11-16])
+
+      assert :ok = perform_job(Worker, %{"due_on" => "2026-11-09"})
+
+      assert_no_email_sent()
+      assert Repo.aggregate(Reminder, :count) == 0
+    end
+
+    test "a retried cron job keeps the due day it was inserted on after midnight" do
+      staff =
+        staff_fixture(%{
+          first_name: "Ada",
+          last_name: "Lovelace",
+          email: "ada@example.com",
+          not_in_directory: false
+        })
+
+      posted_scan(staff, "20.00", %{collected_on: ~D[2026-11-01]})
+
+      # The Monday cron job failed and Oban rescheduled it just after midnight
+      # on Tuesday: scheduled_at moved, inserted_at still names Monday.
+      inserted_at = DateTime.new!(~D[2026-11-09], ~T[08:00:00], Clock.zone())
+      scheduled_at = DateTime.new!(~D[2026-11-10], ~T[00:01:00], Clock.zone())
+      today(~D[2026-11-10])
+
+      job =
+        build_job(Worker, %{},
+          attempt: 2,
+          inserted_at: inserted_at,
+          scheduled_at: scheduled_at
+        )
+
+      assert :ok = perform_job(job)
+
+      assert [reminder] = Reminders.list_reminders(staff)
+      assert reminder.sent_on == ~D[2026-11-09]
+
+      assert_email_sent(fn email ->
+        assert email.to == [{"Ada Lovelace", "ada@example.com"}]
+      end)
+    end
+
+    test "makes up a missed run two days after the due day" do
+      staff = staff_fixture(%{email: "ada@example.com", not_in_directory: false})
+      posted_scan(staff, "20.00", %{collected_on: ~D[2026-11-01]})
+
+      today(~D[2026-11-11])
+
+      assert :ok = perform_job(Worker, %{"due_on" => "2026-11-09"})
+
+      assert [reminder] = Reminders.list_reminders(staff)
+      assert reminder.sent_on == ~D[2026-11-09]
+    end
+
+    test "logs a missed run more than two days late and stops without another retry" do
+      staff = staff_fixture(%{email: "ada@example.com", not_in_directory: false})
+      posted_scan(staff, "20.00", %{collected_on: ~D[2026-11-01]})
+
+      today(~D[2026-11-12])
+
+      log =
+        capture_log(fn ->
+          assert :ok = perform_job(Worker, %{"due_on" => "2026-11-09"})
+        end)
+
+      assert log =~ "2026-11-09"
+      assert log =~ "not sent"
+      assert_no_email_sent()
+      assert Repo.aggregate(Reminder, :count) == 0
     end
 
     test "skips inactive staff, staff not in the Directory, staff with no email and credits" do
@@ -233,7 +328,7 @@ defmodule Chathams.RemindersTest do
         })
 
       today(~D[2026-11-09])
-      assert :ok = perform_job(Worker, %{})
+      assert :ok = run_daily()
 
       assert_email_sent(fn email ->
         assert email.to == [{"some first_name some last_name", "reminder@example.com"}]
@@ -252,7 +347,7 @@ defmodule Chathams.RemindersTest do
       posted_scan(other, "5.00", %{collected_on: ~D[2026-11-05]})
 
       today(~D[2026-11-09])
-      assert :ok = perform_job(Worker, %{})
+      assert :ok = run_daily()
 
       assert_email_sent(fn email ->
         assert email.text_body =~ "Last collection: $0.00"
@@ -267,7 +362,7 @@ defmodule Chathams.RemindersTest do
       scan_fixture(%{collected_on: ~D[2026-11-05]})
 
       today(~D[2026-11-09])
-      assert :ok = perform_job(Worker, %{})
+      assert :ok = run_daily()
 
       assert_email_sent(fn email ->
         assert email.text_body =~ "Last collection: $12.40"
@@ -280,7 +375,7 @@ defmodule Chathams.RemindersTest do
 
       for date <- [~D[2026-11-02], ~D[2026-11-09], ~D[2026-11-16]] do
         today(date)
-        assert :ok = perform_job(Worker, %{})
+        assert :ok = run_daily()
       end
 
       assert Enum.map(Reminders.list_reminders(staff), & &1.level) == [:firm, :normal, :normal]
@@ -295,12 +390,12 @@ defmodule Chathams.RemindersTest do
 
       # A day the schedule does not make due still breaks the run.
       today(~D[2026-11-17])
-      assert :ok = perform_job(Worker, %{})
+      assert :ok = run_daily()
       assert Accounts.get_staff!(staff.sid).reminder_streak == 0
 
       posted_scan(staff, "20.00", %{collected_on: ~D[2026-11-20]})
       today(~D[2026-11-23])
-      assert :ok = perform_job(Worker, %{})
+      assert :ok = run_daily()
 
       assert [newest | _older] = Reminders.list_reminders(staff)
       assert newest.level == :normal
@@ -316,7 +411,7 @@ defmodule Chathams.RemindersTest do
       today(~D[2026-11-09])
       assert %{level: :normal, text: text} = Reminders.current(staff)
       assert text == Settings.get(:reminder_text_normal)
-      assert :ok = perform_job(Worker, %{})
+      assert :ok = run_daily()
 
       assert %{level: :normal} = Reminders.current(Accounts.get_staff!(staff.sid))
     end
@@ -336,7 +431,7 @@ defmodule Chathams.RemindersTest do
       assert Reminders.current(staff) == nil
 
       today(~D[2026-11-09])
-      assert :ok = perform_job(Worker, %{})
+      assert :ok = run_daily()
       assert_no_email_sent()
     end
   end
@@ -347,7 +442,7 @@ defmodule Chathams.RemindersTest do
       posted_scan(staff, "20.00", %{collected_on: ~D[2026-11-01]})
 
       today(~D[2026-11-09])
-      assert :ok = perform_job(Worker, %{})
+      assert :ok = run_daily()
 
       statement = Reports.statement(staff)
       open = Enum.find(statement.entries, &(&1.collected_on == nil))
@@ -355,6 +450,13 @@ defmodule Chathams.RemindersTest do
       assert reminder.sent_on == ~D[2026-11-09]
       assert reminder.level == :normal
     end
+  end
+
+  # The daily cron job has no due day argument; it takes the day it was
+  # inserted. A test builds it for the mocked today so the job matches.
+  defp run_daily do
+    at = DateTime.new!(Clock.today(), ~T[08:00:00], Clock.zone())
+    perform_job(build_job(Worker, %{}, inserted_at: at))
   end
 
   defp today(date) do

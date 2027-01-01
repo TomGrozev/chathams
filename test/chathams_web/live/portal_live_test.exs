@@ -250,7 +250,8 @@ defmodule ChathamsWeb.PortalLiveTest do
       posted_scan(staff, "20.00", %{collected_on: ~D[2026-11-01]})
       reminder_settings()
       today(~D[2026-11-09])
-      assert :ok = perform_job(Chathams.Reminders.Worker, %{})
+      at = DateTime.new!(~D[2026-11-09], ~T[08:00:00], Chathams.Clock.zone())
+      assert :ok = perform_job(Chathams.Reminders.Worker, %{}, inserted_at: at)
 
       conn = log_in(conn, identity: staff.sid)
 
