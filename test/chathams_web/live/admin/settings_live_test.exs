@@ -77,6 +77,8 @@ defmodule ChathamsWeb.Admin.SettingsLiveTest do
       {:ok, view, _html} = live(conn, "/admin/settings/chathams")
       render_async(view)
 
+      refute has_element?(view, "#items-1 a[data-confirm]")
+
       render_click(view, "delete", %{"id" => "1"})
 
       assert %{id: 1} = Chathams.Repo.get(Chathams.Settings.Setting, 1)
