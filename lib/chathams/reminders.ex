@@ -189,20 +189,8 @@ defmodule Chathams.Reminders do
   defp send_one(staff, amount, balance, settings, today, portal_url, acc) do
     case claim(staff, today, amount, balance, settings) do
       {:ok, {reminder, level}} ->
-        email =
-          Email.reminder(%{
-            staff: staff,
-            level: level,
-            text: text(settings, level),
-            balance: balance,
-            last_collection_total: last_collection_total(staff),
-            claims: Claims.pending_claims(staff),
-            bank_details: settings.bank_details,
-            portal_url: portal_url
-          })
-
-        case Mailer.deliver(email) do
-          {:ok, _email} ->
+        case deliver_email(staff, level, balance, settings, portal_url) do
+          :ok ->
             %{acc | sent: acc.sent ++ [reminder]}
 
           {:error, reason} ->
@@ -213,6 +201,31 @@ defmodule Chathams.Reminders do
       :already_reminded ->
         acc
     end
+  end
+
+  # A raise or exit from the mailer is a failed delivery like any other: the
+  # claim must be released so the statement does not log an unsent reminder.
+  defp deliver_email(staff, level, balance, settings, portal_url) do
+    email =
+      Email.reminder(%{
+        staff: staff,
+        level: level,
+        text: text(settings, level),
+        balance: balance,
+        last_collection_total: last_collection_total(staff),
+        claims: Claims.pending_claims(staff),
+        bank_details: settings.bank_details,
+        portal_url: portal_url
+      })
+
+    case Mailer.deliver(email) do
+      {:ok, _email} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  rescue
+    error -> {:error, {:exception, Exception.message(error)}}
+  catch
+    kind, reason -> {:error, {kind, reason}}
   end
 
   # The staff row lock makes the streak read and bump one step, so the level

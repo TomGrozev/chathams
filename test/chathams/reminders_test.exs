@@ -20,6 +20,46 @@ defmodule Chathams.RemindersTest do
   alias Chathams.Reports
   alias Chathams.Settings
 
+  defmodule DeliveryStub do
+    @moduledoc false
+
+    @spec deliver(struct(), keyword()) :: no_return()
+    def deliver(_email, _config), do: raise("smtp is down")
+  end
+
+  describe "delivery failures" do
+    test "releases the reminder and records the failure when delivery raises" do
+      staff =
+        staff_fixture(%{
+          first_name: "Ada",
+          last_name: "Lovelace",
+          email: "ada@example.com",
+          not_in_directory: false
+        })
+
+      posted_scan(staff, "20.00", %{collected_on: ~D[2026-11-01]})
+
+      original = Application.get_env(:chathams, Chathams.Mailer)
+
+      Application.put_env(
+        :chathams,
+        Chathams.Mailer,
+        Keyword.put(original || [], :adapter, DeliveryStub)
+      )
+
+      on_exit(fn -> Application.put_env(:chathams, Chathams.Mailer, original) end)
+
+      today(~D[2026-11-09])
+
+      assert {:ok, %{sent: [], failed: [{failed, _reason}]}} =
+               Reminders.send_due("http://localhost/")
+
+      assert failed.sid == staff.sid
+      assert Reminders.list_reminders(staff) == []
+      assert Accounts.get_staff!(staff.sid).reminder_streak == 0
+    end
+  end
+
   setup do
     start_supervised!(Chathams.Directory.InMemory)
     settings(reminder_limit: Decimal.new("9.00"), reminder_interval_weeks: 1, reminder_weekday: 1)
