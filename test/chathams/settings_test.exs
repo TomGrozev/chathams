@@ -2,6 +2,7 @@ defmodule Chathams.SettingsTest do
   use Chathams.DataCase
 
   alias Chathams.Settings
+  alias Chathams.Settings.Setting
 
   describe "defaults" do
     test "match the spec" do
@@ -34,6 +35,16 @@ defmodule Chathams.SettingsTest do
     test "returns one setting by name" do
       assert Settings.get(:review_threshold) == 0.9
       assert Settings.get(:reminder_interval_weeks) == 2
+    end
+  end
+
+  describe "the duplicate minimum" do
+    test "can be as high as the boxes on a whole page" do
+      # Eight rows, each with twelve price boxes and two cash paid boxes.
+      assert Setting.changeset(Settings.get(), %{duplicate_min_filled_boxes: 112}).valid?
+
+      changeset = Setting.changeset(Settings.get(), %{duplicate_min_filled_boxes: 113})
+      assert %{duplicate_min_filled_boxes: [_message]} = errors_on(changeset)
     end
   end
 

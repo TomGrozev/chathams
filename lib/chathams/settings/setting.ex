@@ -4,6 +4,8 @@ defmodule Chathams.Settings.Setting do
   use Ecto.Schema
   import Ecto.Changeset
 
+  alias Chathams.Sheet.Template
+
   @derive {
     Blank.Schema,
     # Blank's derive turns literal field names into patterns the compiler reads
@@ -132,13 +134,13 @@ defmodule Chathams.Settings.Setting do
       greater_than_or_equal_to: 0,
       less_than_or_equal_to: 1
     )
-    # Bounds fit each column and keep the setting meaningful: a ledger row has
-    # ten price boxes, a reminder interval or firm-text wait longer than a year
-    # never reaches a staff member, scan retention counts at most ten years,
-    # and the money limit fits the numeric(10,2) column.
+    # Duplicate detection counts the filled boxes of a whole page. An interval or
+    # a wait for the firm text longer than a year would in effect turn it off, and
+    # the reminder limit is as large as its numeric(10,2) column holds.
     |> validate_number(:duplicate_min_filled_boxes,
       greater_than_or_equal_to: 1,
-      less_than_or_equal_to: 10
+      less_than_or_equal_to:
+        Template.rows_per_page() * (Template.price_box_count() + Template.cash_paid_box_count())
     )
     |> validate_number(:duplicate_match_share,
       greater_than_or_equal_to: 1,
