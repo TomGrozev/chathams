@@ -104,7 +104,10 @@ defmodule ChathamsWeb.StatementComponents do
         <ul class="pt-lines">
           <li :for={reminder <- entry.reminders} class="pt-line">
             <span class="pt-what">
-              Reminder, {short_date(reminder.sent_on)}
+              Reminder, {Calendar.strftime(
+                DateTime.shift_zone!(reminder.sent_at, Chathams.Clock.zone()),
+                "%-d %B %Y, %H:%M"
+              )}
               <span class="pt-chip">{level_label(reminder.level)}</span>
             </span>
             <span class="pt-amount">{balance_text(reminder.balance)}</span>
