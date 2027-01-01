@@ -103,6 +103,20 @@ defmodule Chathams.ProductsTest do
 
       assert errors_on(changeset)[:price]
     end
+
+    test "rejects a price with more than two decimal places" do
+      assert {:error, changeset} =
+               Products.create_product(%{name: "Milk", price: "1.204"})
+
+      assert errors_on(changeset)[:price] == ["must have at most two decimal places"]
+    end
+
+    test "rejects a price above the column range" do
+      assert {:error, changeset} =
+               Products.create_product(%{name: "Milk", price: "100000000"})
+
+      assert errors_on(changeset)[:price] == ["must be less than or equal to 99999999.99"]
+    end
   end
 
   describe "update_product/2" do

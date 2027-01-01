@@ -47,6 +47,16 @@ defmodule Chathams.Products.Product do
     |> validate_required([:name, :price])
     |> validate_length(:name, max: 120)
     |> validate_length(:category, max: 60)
-    |> validate_number(:price, greater_than_or_equal_to: 0)
+    |> validate_number(:price,
+      greater_than_or_equal_to: 0,
+      less_than_or_equal_to: Decimal.new("99999999.99")
+    )
+    |> validate_change(:price, fn :price, price ->
+      if Decimal.equal?(Decimal.round(price, 2), price) do
+        []
+      else
+        [price: "must have at most two decimal places"]
+      end
+    end)
   end
 end
