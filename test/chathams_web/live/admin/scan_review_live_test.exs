@@ -187,6 +187,118 @@ defmodule ChathamsWeb.Admin.ScanReviewLiveTest do
     assert has_element?(view, "#duplicate-compare-overlay-#{duplicate.id}")
   end
 
+  test "settles an excluded page of a posted scan and includes it once", %{
+    conn: conn,
+    staff: staff
+  } do
+    newcomer = staff_fixture()
+    {posted, page} = posted_with_open_excluded_page(staff)
+
+    {:ok, view, _html} = live(conn, "/admin/scans/#{posted.id}/review?page=2")
+    [box_flag, row_flag] = Ledger.list_excluded_page_flags(posted, page)
+    assert has_element?(view, "#include-effect", "This scan is posted.")
+    assert has_element?(view, "#settle-p-#{box_flag.box.id}[aria-current=true]")
+    assert has_element?(view, "#settle-r-#{row_flag.row.id}")
+
+    view |> element("#include-page") |> render_click()
+    assert render(view) =~ "Page 2 is still excluded. Left to settle:"
+
+    duplicate =
+      posted |> Ledger.list_excluded_page_flags(page) |> Enum.find_value(& &1.duplicate)
+
+    assert has_element?(view, "#settle-d-#{duplicate.id}")
+
+    view |> form("#amount-form", %{amount: "4.00"}) |> render_submit()
+    assert has_element?(view, "#settle-r-#{row_flag.row.id}[aria-current=true]")
+
+    view |> form("#owner-search", %{query: newcomer.sid}) |> render_change()
+    view |> element("#owner-0") |> render_click()
+    assert has_element?(view, "#settle-d-#{duplicate.id}[aria-current=true]")
+    assert has_element?(view, "#keep-effect", "Keep also includes this page")
+    assert Decimal.equal?(Ledger.balance(staff), "11.00")
+
+    view |> element("#duplicate-compare-open-#{duplicate.id}") |> render_click()
+    view |> element("#duplicate-compare-keep-#{duplicate.id}") |> render_click()
+
+    assert render(view) =~ "Page 2 included."
+    assert has_element?(view, "#page-chip-2", "Done")
+    refute has_element?(view, "#include-page")
+    assert Decimal.equal?(Ledger.balance(staff), "21.00")
+    assert Decimal.equal?(Ledger.balance(newcomer), "1.50")
+
+    # The page is posted now, so an event sent without its control is refused.
+    render_click(view, "select", %{"ref" => "p-#{box_flag.box.id}"})
+    refute has_element?(view, "#amount-form")
+    render_submit(view, "commit", %{"amount" => "9.00"})
+    assert render(view) =~ "This scan is already posted."
+    assert Decimal.equal?(Ledger.balance(staff), "21.00")
+  end
+
+  test "says what is left when Keep does not include the page", %{conn: conn, staff: staff} do
+    {posted, page} = posted_with_open_excluded_page(staff)
+    {:error, {:blocked, _blockers}} = Ledger.include_page(posted, page)
+
+    duplicate =
+      posted |> Ledger.list_excluded_page_flags(page) |> Enum.find_value(& &1.duplicate)
+
+    {:ok, view, _html} = live(conn, "/admin/scans/#{posted.id}/review?page=2")
+    view |> element("#settle-d-#{duplicate.id}") |> render_click()
+    view |> element("#duplicate-compare-open-#{duplicate.id}") |> render_click()
+    view |> element("#duplicate-compare-keep-#{duplicate.id}") |> render_click()
+
+    assert render(view) =~ "Decision saved. Page 2 is still excluded. Left to settle:"
+    assert has_element?(view, "#page-chip-2", "Excluded")
+    refute has_element?(view, "#settle-d-#{duplicate.id}")
+    assert has_element?(view, "#include-page")
+  end
+
+  test "a page excluded after Post is read only and can be included", %{
+    conn: conn,
+    staff: staff
+  } do
+    boxes = [box(:price_box, 1, "5.00"), box(:cash_paid_box, 1, "2.00")]
+    {:ok, posted} = [page(1, [row(1, staff.sid, boxes)])] |> ingested() |> Ledger.post_scan()
+    [%{page: page, rows: [%{boxes: [price, _cash]}]}] = Ledger.list_review_pages(posted)
+    {:ok, _excluded} = Ledger.exclude_page(posted, page, :blank_page)
+
+    {:ok, view, _html} = live(conn, "/admin/scans/#{posted.id}/review")
+    assert has_element?(view, "#include-effect", "its boxes are read only")
+
+    view |> element("#box-p-#{price.id}") |> render_click()
+    refute has_element?(view, "#amount-form")
+    render_click(view, "mark", %{"as" => "empty"})
+    assert render(view) =~ "This scan is already posted."
+
+    view |> element("#include-page") |> render_click()
+    assert Decimal.equal?(Ledger.balance(staff), "3.00")
+    assert [_payment] = Ledger.payments_for_scan(posted)
+  end
+
+  # Page 1 posts 5.00. Page 2 is excluded with an open box and a row without a
+  # staff member, and a scan posted later holds the same three other boxes.
+  defp posted_with_open_excluded_page(staff) do
+    same_boxes = fn ->
+      for {amount, number} <- Enum.with_index(["1.00", "2.00", "3.00"], 1),
+          do: box(:price_box, number, amount)
+    end
+
+    scan =
+      ingested([
+        page(1, [row(1, staff.sid, [box(:price_box, 1, "5.00")])]),
+        page(2, [
+          row(1, staff.sid, same_boxes.() ++ [box(:price_box, 4, "4.00", score: 0.5)]),
+          row(2, "NEW0001", [box(:price_box, 1, "1.50")])
+        ])
+      ])
+
+    [_first, %{page: page}] = Ledger.list_review_pages(scan)
+    {:ok, page} = Ledger.exclude_page(scan, page, :duplicate)
+    {:ok, posted} = Ledger.post_scan(scan)
+    other = ingested([page(1, [row(1, staff.sid, same_boxes.())])])
+    {:ok, _other} = Ledger.post_scan(other)
+    {posted, page}
+  end
+
   defp duplicate_of_earlier_scan(staff) do
     boxes = fn ->
       [

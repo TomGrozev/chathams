@@ -91,21 +91,23 @@ defmodule ChathamsWeb.Admin.CorrectionsLiveTest do
     assert Decimal.equal?(Ledger.balance(staff), Decimal.new("10.00"))
   end
 
-  test "refuses to include a page with a row that has no staff member and names the row", %{
+  test "opens the review screen on a page that still has work before it can be included", %{
     conn: conn
   } do
+    start_supervised!(Chathams.Directory.InMemory)
     scan = ownerless_posted_scan()
     page = hd(Scans.get_scan_with_pages!(scan.id).pages)
 
     {:ok, view, _html} = live(conn, "/admin/scans/#{scan.id}/corrections")
 
-    view
-    |> element("#include-page-#{page.id}")
-    |> render_click()
+    {:ok, review, _html} =
+      view
+      |> element("#include-page-#{page.id}")
+      |> render_click()
+      |> follow_redirect(conn, "/admin/scans/#{scan.id}/review?page=1")
 
-    html = render(view)
-    assert html =~ "This page cannot come back yet."
-    assert html =~ "Row 1 has no staff member."
+    assert render(review) =~ "Page 1 is still excluded."
+    assert has_element?(review, "#include-items", "row 1")
     assert hd(Scans.get_scan_with_pages!(scan.id).pages).excluded_at
     assert Ledger.payments_for_scan(scan) == []
   end

@@ -1,7 +1,8 @@
 defmodule ChathamsWeb.Admin.ScanReviewLive do
   @moduledoc """
   The review screen: an admin works through one scan's flags, box after box,
-  and then posts the scan.
+  and then posts the scan. After Post only the open work on an excluded page can
+  change, so the admin can settle it and include the page.
 
   Every box, row and page the admin can open has a reference string (`ref`):
   `p-ID` and `c-ID` for price and cash paid boxes, `e-ROW-KIND-NUMBER` for a
@@ -21,7 +22,7 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
   alias Chathams.Settings
   alias Chathams.Sheet.Template
 
-  import Chathams.PostingRules, only: [is_posting_review_state: 1]
+  import Chathams.PostingRules, only: [is_posted_status: 1, is_posting_review_state: 1]
 
   on_mount {__MODULE__, :active_link}
 
@@ -70,7 +71,7 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
   ]
 
   @impl Phoenix.LiveView
-  def mount(%{"id" => id}, _session, socket) do
+  def mount(%{"id" => id} = params, _session, socket) do
     scan = Scans.get_scan_for_review!(String.to_integer(id))
     :ok = Ledger.ensure_ingested(scan)
     settings = Settings.get()
@@ -89,9 +90,24 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
       |> assign(owner_query: "", owners: [], amount_error: nil)
       |> load()
 
-    first = List.first(socket.assigns.queue)
-    {:ok, select(socket, first)}
+    {:ok, open_first(socket, params["page"])}
   end
+
+  # A posted scan opens on a flag only when a link names the page, because an
+  # admin may have left work open on an excluded page on purpose.
+  defp open_first(%{assigns: %{scan: scan, pages: pages}} = socket, number)
+       when is_posted_status(scan.status) do
+    case Enum.find(pages, &(to_string(&1.page.number) == number)) do
+      %{page: page} ->
+        first = socket.assigns.flags |> page_flags(page) |> List.first()
+        socket |> assign(page_number: page.number) |> select(first && flag_ref(first))
+
+      nil ->
+        select(socket, nil)
+    end
+  end
+
+  defp open_first(socket, _number), do: select(socket, List.first(socket.assigns.queue))
 
   @impl Phoenix.LiveView
   def render(assigns) do
@@ -104,16 +120,18 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
         _ -> nil
       end
 
+    assigns = assign_page_work(assigns)
+
     assigns =
       assign(assigns,
-        open?: assigns.scan.status == "in_review",
+        card_open?: current != nil and editable?(assigns.scan, current),
         current: current,
         flag: flag,
-        group_left: flag && group_left(assigns.flags, flag.kind),
+        group_left: flag && group_left(assigns.work, flag.kind),
         match: dup_match,
         threshold: Settings.get(:review_threshold),
         reasons: PostingRules.exclusion_options(),
-        compare_ref: compare_ref(assigns.flags, assigns.page_number),
+        compare_ref: compare_ref(assigns.work, assigns.page_number),
         price_count: Template.price_box_count(),
         cash_count: Template.cash_paid_box_count()
       )
@@ -168,7 +186,9 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
       />
       <div :if={@scan.posted_at} id="posted-banner" class="rv-banner">
         <b>Scan posted by {person(@scan.posted_by)} on {long_time(@scan.posted_at)}.</b>
-        This scan is now read only.
+        {if @will_post.excluded_pages == [],
+          do: "This scan is now read only.",
+          else: "This scan is now read only, except for open work on its excluded pages."}
       </div>
 
       <div class="grid items-stretch gap-4 lg:grid-cols-[minmax(0,1fr)_20rem]">
@@ -183,7 +203,7 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
             />
           </nav>
 
-          <div :if={@open?} id="flag-bar" class="rv-bar">
+          <div :if={@open? or @to_settle != []} id="flag-bar" class="rv-bar">
             <span><b>{@to_check}</b> to check</span>
             <span :if={@flag} id="current-flag" class="rv-bar-current">
               <span class="rv-num is-current">{@numbers[@ref]}</span>
@@ -212,7 +232,7 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
                 Next
               </button>
             </span>
-            <span class="text-base-content/70">{group_counts(@flags)}</span>
+            <span class="text-base-content/70">{group_counts(@work)}</span>
           </div>
 
           <section
@@ -225,7 +245,7 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
             <div class="rv-toolbar">
               <span class="mr-auto text-base-content/70">Arrow keys move between boxes.</span>
               <button
-                :if={@open? and @compare_ref}
+                :if={(@open? or @settling?) and @compare_ref}
                 id="compare-pages"
                 type="button"
                 class="rv-link rv-press"
@@ -253,21 +273,47 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
                 {if page.exclusion_note, do: "#{page.exclusion_note}. "}Nothing on this page changes a balance.
               </span>
               <button
-                :if={@open?}
+                :if={@open? or @settling?}
                 id="include-page"
                 type="button"
                 class="rv-btn rv-press ml-auto"
+                aria-describedby={@settling? && "include-effect"}
                 phx-click="include_page"
                 phx-value-page={page.id}
               >
                 Include page again
               </button>
             </div>
+            <div :if={@settling?} id="include-work" class="rv-card-text">
+              <p id="include-effect">{include_effect(@scan, page)}</p>
+              <p :if={@to_settle != []} id="include-needs" class="mt-2 font-semibold">
+                Settle these before you include it:
+              </p>
+              <ul
+                :if={@to_settle != []}
+                id="include-items"
+                aria-labelledby="include-needs"
+                class="mt-1 flex flex-wrap gap-x-5 gap-y-1"
+              >
+                <li :for={flag <- @to_settle}>
+                  <button
+                    id={"settle-#{flag_ref(flag)}"}
+                    type="button"
+                    class="rv-link rv-press underline"
+                    aria-current={@ref == flag_ref(flag) && "true"}
+                    phx-click="select"
+                    phx-value-ref={flag_ref(flag)}
+                  >
+                    {flag_label(flag)}
+                  </button>
+                </li>
+              </ul>
+            </div>
             <p :if={page.status != "ok"} class="rv-note-bar">
               The corner markers were not found, so nothing on this page was read.
             </p>
 
-            <div class={["rv-sheet", page.excluded_at && "is-excluded"]}>
+            <div class={["rv-sheet", page.excluded_at && @to_settle == [] && "is-excluded"]}>
               <div class="rv-sheet-title">
                 <span>{sheet_header(@sheet.shop, rows)}</span>
                 <span>{long_date(@scan.collected_on)}, page {page.number}</span>
@@ -350,7 +396,8 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
               current={@current}
               scan={@scan}
               ref={@ref}
-              open?={@open?}
+              open?={@card_open?}
+              empty_text={@empty_text}
               draft={@draft}
               amount_error={@amount_error}
               owners={@owners}
@@ -485,6 +532,24 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
     """
   end
 
+  # Before Post the work is every flag of the scan. After Post it is only what
+  # blocks including the excluded page on screen.
+  defp assign_page_work(assigns) do
+    open? = assigns.scan.status == "in_review"
+    shown = Enum.find_value(assigns.pages, &(&1.page.number == assigns.page_number && &1.page))
+    settling? = shown != nil and settling_page?(assigns.scan, shown)
+    to_settle = if settling?, do: page_flags(assigns.flags, shown), else: []
+
+    assign(assigns,
+      open?: open?,
+      settling?: settling?,
+      to_settle: to_settle,
+      work: if(open?, do: assigns.flags, else: to_settle),
+      to_check: if(open?, do: assigns.to_check, else: length(to_settle)),
+      empty_text: empty_text(open?, settling?, to_settle)
+    )
+  end
+
   attr :page, :map, required: true, doc: "the scan page"
   attr :rows, :list, required: true, doc: "the page's rows with their boxes"
   attr :flags, :list, required: true, doc: "the scan's open flags"
@@ -559,6 +624,7 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
   attr :scan, :map, required: true
   attr :ref, :string
   attr :open?, :boolean
+  attr :empty_text, :string, doc: "what to do next when no item is open"
   attr :draft, :string
   attr :amount_error, :string
   attr :owners, :list
@@ -572,11 +638,7 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
 
   defp card(%{current: nil} = assigns) do
     ~H"""
-    <p id="card-empty" class="rv-card-text">
-      {if @open?,
-        do: "No flags left. Open any box to check it, or post the scan.",
-        else: "No flags left. This scan is posted, so every box is read only."}
-    </p>
+    <p id="card-empty" class="rv-card-text">{@empty_text}</p>
     """
   end
 
@@ -751,6 +813,9 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
       {@dup.match_share}% of its boxes match page {@match.number} of {@match.scan.original_file_name}.
       Posted, its amounts would count twice.
     </p>
+    <p :if={@open? and not is_nil(@page.excluded_at)} id="keep-effect" class="rv-card-text">
+      {keep_effect(@page)}
+    </p>
     <div :if={@open?}>
       <.live_component
         module={ChathamsWeb.Admin.DuplicateCompare}
@@ -847,8 +912,8 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
   end
 
   def handle_event("step", %{"by" => by}, socket) do
-    %{queue: queue, ref: ref} = socket.assigns
-    index = Enum.find_index(queue, &(&1 == ref)) || -1
+    queue = work_queue(socket.assigns)
+    index = Enum.find_index(queue, &(&1 == socket.assigns.ref)) || -1
     count = length(queue)
     target = if count > 0, do: Enum.at(queue, Integer.mod(index + String.to_integer(by), count))
     {:noreply, select(socket, target)}
@@ -956,16 +1021,18 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
     case Ledger.include_page(socket.assigns.scan, page,
            audit_context: socket.assigns.audit_context
          ) do
-      {:ok, _page} ->
-        {:noreply, load(socket)}
+      {:ok, page} ->
+        {:noreply, included(socket, page)}
 
-      {:error, {:blocked, blockers}} ->
+      {:error, {:blocked, _blockers}} ->
+        socket = reload(socket)
+        left = page_flags(socket.assigns.flags, page)
+        first = List.first(left)
+
         {:noreply,
-         put_flash(
-           socket,
-           :error,
-           "This page cannot come back yet. " <> Enum.map_join(blockers, " ", &blocker_text/1)
-         )}
+         socket
+         |> put_flash(:error, still_excluded_text(page, left))
+         |> select(first && flag_ref(first))}
 
       {:error, _reason} ->
         {:noreply, put_flash(socket, :error, "The page could not be included.")}
@@ -1001,15 +1068,46 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
   ## Info
 
   @impl Phoenix.LiveView
+  def handle_info({:duplicate_decided, %{page: %{excluded_at: nil} = page}}, socket),
+    do: {:noreply, included(socket, page)}
+
+  def handle_info({:duplicate_decided, %{page: %{excluded_at: _} = page}}, socket) do
+    socket = reload(socket)
+    text = still_excluded_text(page, page_flags(socket.assigns.flags, page))
+    {:noreply, socket |> put_flash(:info, "Decision saved. " <> text) |> advance()}
+  end
+
   def handle_info({:duplicate_decided, _flag}, socket),
     do: {:noreply, socket |> load() |> advance()}
 
   ## State
 
+  # Another admin may have posted the scan since this screen opened.
+  defp reload(socket) do
+    socket |> assign(scan: Scans.get_scan_for_review!(socket.assigns.scan.id)) |> load()
+  end
+
+  defp included(socket, page) do
+    socket = socket |> clear_flash() |> reload()
+
+    if is_posted_status(socket.assigns.scan.status) do
+      socket
+      |> put_flash(
+        :info,
+        "Page #{page.number} included. Its amounts now count in staff balances."
+      )
+      |> select(nil)
+      |> push_event("review:focus", %{id: "page-chip-#{page.number}"})
+    else
+      socket
+    end
+  end
+
   defp load(socket) do
     scan = socket.assigns.scan
     pages = Ledger.list_review_pages(scan)
-    flags = Ledger.list_flags(scan)
+    flag_lists = flag_lists(scan, pages)
+    flags = Enum.concat(flag_lists)
     refs = flags |> Enum.map(&flag_ref/1) |> Enum.uniq()
     queue = Enum.uniq(Map.get(socket.assigns, :queue, []) ++ refs)
 
@@ -1022,7 +1120,7 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
       pages: pages,
       flags: flags,
       to_check: length(refs),
-      numbers: refs |> Enum.with_index(1) |> Map.new(),
+      numbers: number_refs(flag_lists),
       queue: queue,
       index: build_index(pages, flags),
       will_post: Ledger.will_post(scan),
@@ -1030,6 +1128,51 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
       page_number: Map.get(socket.assigns, :page_number, 1)
     )
   end
+
+  # Each list is numbered from 1. Before Post the whole scan is one piece of
+  # work; after Post each excluded page is settled on its own.
+  defp flag_lists(%{status: status} = scan, pages) when is_posted_status(status) do
+    for %{page: page} <- pages, settling_page?(scan, page) do
+      Ledger.list_excluded_page_flags(scan, page)
+    end
+  end
+
+  defp flag_lists(scan, _pages), do: [Ledger.list_flags(scan)]
+
+  defp number_refs(flag_lists) do
+    for flags <- flag_lists,
+        {ref, number} <- flags |> Enum.map(&flag_ref/1) |> Enum.uniq() |> Enum.with_index(1),
+        into: %{},
+        do: {ref, number}
+  end
+
+  # Nothing was read on a page without corner markers, so it has nothing to
+  # settle and can never be included.
+  defp settling_page?(scan, page) do
+    is_posted_status(scan.status) and not is_nil(page.excluded_at) and page.status == "ok"
+  end
+
+  defp editable?(%{status: "in_review"}, _current), do: true
+  defp editable?(scan, {:duplicate, flag}), do: settling_page?(scan, flag.page)
+
+  defp editable?(scan, current) do
+    page = page_of(current)
+    settling_page?(scan, page) and Ledger.page_editable?(scan, page)
+  end
+
+  defp page_flags(flags, page),
+    do: flags |> Enum.filter(&(&1.page.id == page.id)) |> Enum.uniq_by(&flag_ref/1)
+
+  # After Post the admin settles one page and then includes it, so moving
+  # between flags stays on the page on screen.
+  defp work_queue(%{scan: %{status: status}} = assigns) when is_posted_status(status) do
+    Enum.filter(assigns.queue, fn ref ->
+      current = Map.get(assigns.index, ref)
+      current && page_of(current).number == assigns.page_number
+    end)
+  end
+
+  defp work_queue(%{queue: queue}), do: queue
 
   defp select(socket, ref) do
     current = ref && Map.get(socket.assigns.index, ref)
@@ -1046,7 +1189,7 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
     socket = if current, do: assign(socket, page_number: page_of(current).number), else: socket
     socket = if match?({:row, _, _}, current), do: search_for_row(socket, current), else: socket
 
-    if current && ref && socket.assigns.scan.status == "in_review",
+    if current && ref && editable?(socket.assigns.scan, current),
       do: push_event(socket, "review:focus", %{id: focus_id(current, ref)}),
       else: socket
   end
@@ -1056,10 +1199,11 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
     assign(socket, owner_query: query, owners: Ledger.find_row_owners(query))
   end
 
-  defp decided(socket, {:ok, _record}), do: {:noreply, socket |> load() |> advance()}
+  defp decided(socket, {:ok, _record}),
+    do: {:noreply, socket |> clear_flash() |> load() |> advance()}
 
   defp decided(socket, {:error, :posted}),
-    do: {:noreply, socket |> put_flash(:error, "This scan is already posted.") |> load()}
+    do: {:noreply, socket |> put_flash(:error, "This scan is already posted.") |> reload()}
 
   defp decided(socket, {:error, %Ecto.Changeset{}}),
     do: {:noreply, assign(socket, amount_error: "Type an amount like 4.80.")}
@@ -1070,7 +1214,8 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
   # Moves to the next undecided flag after the current one, preferring flags
   # that are still open over boxes already marked unreadable.
   defp advance(socket) do
-    %{queue: queue, ref: ref, numbers: numbers, index: index} = socket.assigns
+    %{ref: ref, numbers: numbers, index: index, scan: scan} = socket.assigns
+    queue = work_queue(socket.assigns)
     position = Enum.find_index(queue, &(&1 == ref)) || -1
     {after_ref, before_ref} = Enum.split(queue, position + 1)
     candidates = Enum.filter(after_ref ++ before_ref, &Map.has_key?(numbers, &1))
@@ -1078,7 +1223,11 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
     next =
       Enum.find(candidates, &(not unreadable?(Map.get(index, &1)))) || List.first(candidates)
 
-    select(socket, next)
+    socket = select(socket, next)
+
+    if is_nil(next) and is_posted_status(scan.status),
+      do: push_event(socket, "review:focus", %{id: "include-page"}),
+      else: socket
   end
 
   defp pick_owner(socket, i) do
@@ -1473,6 +1622,40 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
   defp blocker_text({:open_flag, flag}), do: flag_label(flag)
   defp blocker_text({:undecided_duplicate, _dup}), do: "A duplicate page is not decided."
   defp blocker_text({:row_without_staff, row}), do: "Row #{row.number} has no staff member."
+
+  defp still_excluded_text(page, []), do: "Page #{page.number} is still excluded."
+
+  defp still_excluded_text(page, left) do
+    "Page #{page.number} is still excluded. Left to settle: " <>
+      Enum.map_join(left, "; ", &flag_label/1) <> "."
+  end
+
+  defp empty_text(true, _settling?, _to_settle),
+    do: "No flags left. Open any box to check it, or post the scan."
+
+  defp empty_text(false, false, _to_settle),
+    do: "This scan is posted, so every box on this page is read only."
+
+  defp empty_text(false, true, []),
+    do: "Nothing is left to settle. Include the page, or leave it excluded."
+
+  defp empty_text(false, true, _to_settle),
+    do: "Choose an item to settle, or leave the page excluded."
+
+  defp include_effect(scan, page) do
+    if Ledger.page_editable?(scan, page),
+      do:
+        "This scan is posted. Including this page adds its purchases and cash payments to staff balances straight away.",
+      else:
+        "This page was posted before it was excluded, so its boxes are read only. Including it puts its amounts back in staff balances straight away. To change an amount, include the page and then correct it."
+  end
+
+  defp keep_effect(%{exclusion_reason: "duplicate"}),
+    do:
+      "Keep also includes this page when nothing else is left to settle. Its amounts then count in staff balances straight away."
+
+  defp keep_effect(_page),
+    do: "Keep settles this duplicate. The page stays excluded until you include it."
 
   defp page_state(%{excluded_at: at}, _flags) when not is_nil(at), do: "Excluded"
 

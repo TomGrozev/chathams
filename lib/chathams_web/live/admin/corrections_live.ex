@@ -109,8 +109,24 @@ defmodule ChathamsWeb.Admin.CorrectionsLive do
         {:error, %Ecto.Changeset{} = changeset} ->
           {:noreply, assign(socket, :error, changeset_message(changeset))}
 
-        {:error, {:blocked, blockers}} ->
-          {:noreply, assign(socket, :error, inclusion_error(blockers))}
+        {:error, {:blocked, _blockers}} when page.status == "ok" ->
+          review = "/scans/#{socket.assigns.scan.id}/review?page=#{page.number}"
+
+          {:noreply,
+           socket
+           |> put_flash(
+             :error,
+             "Page #{page.number} is still excluded. Settle what is listed here, then include it."
+           )
+           |> push_navigate(to: Path.join(socket.assigns.path_prefix, review))}
+
+        {:error, {:blocked, _blockers}} ->
+          {:noreply,
+           assign(
+             socket,
+             :error,
+             "The corner markers were not found, so nothing on this page was read."
+           )}
 
         {:error, _reason} ->
           {:noreply, assign(socket, :error, "That page was not found on this scan.")}
@@ -139,28 +155,6 @@ defmodule ChathamsWeb.Admin.CorrectionsLive do
         {:noreply, assign(socket, :error, changeset_message(changeset))}
     end
   end
-
-  # A page excluded before Post was never gated, and after Post nothing on it
-  # can be repaired. Name what the admin must fix before it can come back.
-  defp inclusion_error(blockers) do
-    reasons = blockers |> Enum.map(&inclusion_blocker/1) |> Enum.uniq()
-    "This page cannot come back yet. " <> Enum.join(reasons, " ")
-  end
-
-  defp inclusion_blocker({:row_without_staff, row}),
-    do: "Row #{row.number} has no staff member."
-
-  defp inclusion_blocker({:undecided_duplicate, _duplicate}),
-    do: "This page is an undecided duplicate."
-
-  defp inclusion_blocker({:open_flag, %{kind: :page_flag}}),
-    do: "The corner markers were not found, so nothing on this page was read."
-
-  defp inclusion_blocker({:open_flag, %{kind: :handwritten_sid, row: row}}),
-    do: "Row #{row.number} has no staff member."
-
-  defp inclusion_blocker({:open_flag, _flag}),
-    do: "A box on this page is not reviewed."
 
   defp correct(socket, purchase, params) do
     case Ledger.correct_purchase(
