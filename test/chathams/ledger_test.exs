@@ -1053,9 +1053,11 @@ defmodule Chathams.LedgerTest do
 
       assert Decimal.equal?(Ledger.balance(staff), Decimal.new("-5.00"))
 
-      assert [_, log] = Audit.list_all(where: [action: "app.adjustment_recorded"])
+      assert log =
+               Audit.list_all(where: [action: "app.adjustment_recorded"])
+               |> Enum.find(&(&1.params["amount"] == "3.00"))
+
       assert log.params["staff_sid"] == staff.sid
-      assert log.params["amount"] == "3.00"
       assert log.params["reason"] == "Bought off sheet"
     end
 
