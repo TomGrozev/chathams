@@ -110,6 +110,63 @@ defmodule Chathams.ScansTest do
     end
   end
 
+  describe "record_reading/2" do
+    test "a late attempt against a posted scan keeps its images and status" do
+      scan = scan_fixture(%{status: "reading"})
+      :ok = Scans.record_reading(scan, [ReaderStub.page_read()])
+      scan = Scans.get_scan_with_pages!(scan.id)
+      assert [page] = scan.pages
+      crop_key = crop_key(page)
+
+      scan
+      |> Ecto.Changeset.change(
+        status: "posted",
+        posted_at: DateTime.utc_now() |> DateTime.truncate(:second)
+      )
+      |> Repo.update!()
+
+      assert :ok = Scans.record_reading(%{scan | status: "reading"}, [ReaderStub.page_read()])
+
+      assert Scans.get_scan!(scan.id).status == "posted"
+      assert {:ok, _image} = Storage.get(page.image_key)
+      assert {:ok, _crop} = Storage.get(crop_key)
+    end
+
+    test "a late attempt does not give an expired scan files back" do
+      scan = scan_fixture(%{status: "reading"})
+      :ok = Scans.record_reading(scan, [ReaderStub.page_read()])
+      scan = Scans.get_scan_with_pages!(scan.id)
+      assert [page] = scan.pages
+      crop_key = crop_key(page)
+      :ok = Storage.delete_many([page.image_key, crop_key])
+
+      scan
+      |> Ecto.Changeset.change(
+        status: "expired",
+        files_expired_at: DateTime.utc_now() |> DateTime.truncate(:second)
+      )
+      |> Repo.update!()
+
+      assert :ok = Scans.record_reading(%{scan | status: "reading"}, [ReaderStub.page_read()])
+
+      assert Scans.get_scan!(scan.id).status == "expired"
+      assert {:error, :not_found} = Storage.get(page.image_key)
+      assert {:error, :not_found} = Storage.get(crop_key)
+    end
+
+    test "a late failure leaves an in-review or posted scan unchanged" do
+      review = scan_fixture(%{status: "in_review", read_error: nil})
+      assert :ok = Scans.record_reading_failure(review, :boom)
+      assert Scans.get_scan!(review.id).status == "in_review"
+      assert Scans.get_scan!(review.id).read_error == nil
+
+      posted = scan_fixture(%{status: "posted", posted_at: DateTime.utc_now(), read_error: nil})
+      assert :ok = Scans.record_reading_failure(posted, :boom)
+      assert Scans.get_scan!(posted.id).status == "posted"
+      assert Scans.get_scan!(posted.id).read_error == nil
+    end
+  end
+
   describe "retry_scan/1" do
     test "moves a failed scan back to reading and enqueues the job" do
       scan = scan_fixture(%{status: "failed", read_error: "Reading failed"})
@@ -124,11 +181,54 @@ defmodule Chathams.ScansTest do
       scan = scan_fixture(%{status: "in_review"})
       assert {:error, :not_failed} = Scans.retry_scan(scan)
     end
+
+    test "allows retrying a reading scan whose job is no longer live" do
+      scan = scan_fixture(%{status: "reading"})
+      {:ok, job} = ReadWorker.new(%{"scan_id" => scan.id}) |> Oban.insert()
+      job |> Ecto.Changeset.change(state: "discarded") |> Repo.update!()
+
+      assert {:ok, retried} = Scans.retry_scan(scan)
+      assert retried.status == "reading"
+      assert_enqueued(worker: ReadWorker, args: %{scan_id: scan.id})
+    end
+
+    test "refuses to retry a reading scan whose job is still live" do
+      scan = scan_fixture(%{status: "reading"})
+      {:ok, _job} = ReadWorker.new(%{"scan_id" => scan.id}) |> Oban.insert()
+
+      assert {:error, :still_reading} = Scans.retry_scan(scan)
+    end
+
+    test "two retries of one failed scan enqueue a single job" do
+      scan = scan_fixture(%{status: "failed", read_error: "Reading failed"})
+
+      assert {:ok, _} = Scans.retry_scan(scan)
+      assert {:error, :still_reading} = Scans.retry_scan(scan)
+
+      assert length(all_enqueued(worker: ReadWorker)) == 1
+      assert Scans.get_scan!(scan.id).status == "reading"
+    end
+
+    test "a stale failed struct cannot retry a scan that moved to review" do
+      scan = scan_fixture(%{status: "failed", read_error: "Reading failed"})
+
+      scan
+      |> Ecto.Changeset.change(status: "in_review", read_error: nil)
+      |> Repo.update!()
+
+      assert {:error, :not_failed} = Scans.retry_scan(scan)
+      assert Scans.get_scan!(scan.id).status == "in_review"
+      refute_enqueued(worker: ReadWorker, args: %{scan_id: scan.id})
+    end
   end
 
   test "the reader stub is the configured seam" do
     assert Chathams.Scan.ReaderStub == Application.get_env(:chathams, :scan_reader)
     assert {:ok, [page]} = ReaderStub.read("%PDF", Chathams.Sheet.Template)
     assert page.number == 1
+  end
+
+  defp crop_key(page) do
+    page.read["rows"] |> hd() |> Map.fetch!("boxes") |> hd() |> Map.fetch!("crop_key")
   end
 end

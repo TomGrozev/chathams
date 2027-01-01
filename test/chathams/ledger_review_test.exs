@@ -94,7 +94,7 @@ defmodule Chathams.LedgerReviewTest do
 
   test "ensure_ingested/1 fills a read scan once and is safe to call twice" do
     staff = staff_fixture()
-    scan = scan_fixture()
+    scan = scan_fixture(%{status: "reading"})
 
     :ok =
       Scans.record_reading(scan, [
@@ -112,7 +112,7 @@ defmodule Chathams.LedgerReviewTest do
   end
 
   defp ingested(reads) do
-    scan = scan_fixture()
+    scan = scan_fixture(%{status: "reading"})
     :ok = Scans.record_reading(scan, reads)
     {:ok, scan} = Ledger.ingest_scan(Scans.get_scan_with_pages!(scan.id))
     scan

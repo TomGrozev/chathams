@@ -1276,7 +1276,7 @@ defmodule Chathams.LedgerTest do
   end
 
   defp scan_with(reads, attrs \\ %{}) do
-    scan = scan_fixture(attrs)
+    scan = scan_fixture(Map.put_new(attrs, :status, "reading"))
     :ok = Scans.record_reading(scan, reads)
     Scans.get_scan_with_pages!(scan.id)
   end

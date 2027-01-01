@@ -25,6 +25,7 @@ defmodule Chathams.Scans do
 
   @topic "scans"
   @posted_statuses PostingRules.posted_statuses()
+  @active_read_job_states ~w(available scheduled executing retryable)
 
   @doc """
   Subscribes the caller to scan changes, so a page can re-read the list when a
@@ -149,29 +150,92 @@ defmodule Chathams.Scans do
   end
 
   @doc """
-  Enqueues reading again for a scan whose reading failed.
-  """
-  @spec retry_scan(Scan.t()) :: {:ok, Scan.t()} | {:error, :not_failed | :not_found | term()}
-  def retry_scan(%Scan{status: "failed"} = scan) do
-    scan =
-      scan
-      |> Ecto.Changeset.change(status: "reading", read_error: nil)
-      |> Repo.update!()
+  Enqueues reading again for a scan whose reading failed, or for a scan still
+  `reading` whose job is no longer live.
 
-    case enqueue(scan) do
-      {:ok, _job} ->
+  The decision uses the scan's current row under a lock, so a stale struct
+  from a second click or an older page cannot queue a second job or move a
+  scan that has already moved on.
+  """
+  @spec retry_scan(Scan.t()) ::
+          {:ok, Scan.t()} | {:error, :not_failed | :not_found | :still_reading | term()}
+  def retry_scan(%Scan{id: id}) do
+    result =
+      Repo.transaction(fn ->
+        case lock_scan(id) do
+          nil -> {:error, :not_found}
+          locked -> retry_locked(locked)
+        end
+      end)
+
+    case result do
+      {:ok, {:ok, scan}} ->
         broadcast_change(scan)
         {:ok, scan}
 
+      {:ok, {:error, reason}} ->
+        {:error, reason}
+
       {:error, reason} ->
-        case record_failure(scan, "Could not start reading: #{inspect(reason)}") do
-          nil -> {:error, :not_found}
-          failed -> {:ok, failed}
-        end
+        {:error, reason}
     end
   end
 
-  def retry_scan(%Scan{}), do: {:error, :not_failed}
+  defp retry_locked(%Scan{status: "failed"} = scan), do: requeue_locked(scan)
+
+  defp retry_locked(%Scan{status: "reading"} = scan) do
+    if active_read_job?(scan),
+      do: {:error, :still_reading},
+      else: requeue_locked(scan)
+  end
+
+  defp retry_locked(%Scan{}), do: {:error, :not_failed}
+
+  defp requeue_locked(scan) do
+    scan = scan |> Ecto.Changeset.change(status: "reading", read_error: nil) |> Repo.update!()
+
+    case enqueue(scan) do
+      {:ok, _job} ->
+        {:ok, scan}
+
+      {:error, reason} ->
+        failed =
+          scan
+          |> Ecto.Changeset.change(
+            status: "failed",
+            read_error: "Could not start reading: #{inspect(reason)}"
+          )
+          |> Repo.update!()
+
+        {:ok, failed}
+    end
+  end
+
+  @doc """
+  Returns the IDs of scans with a live reading job, so the scan page can tell
+  a scan whose job was lost from one still being read.
+  """
+  @spec reading_scan_ids() :: MapSet.t()
+  def reading_scan_ids do
+    from(j in Oban.Job,
+      where:
+        j.worker == ^Oban.Worker.to_string(ReadWorker) and
+          j.state in ^@active_read_job_states,
+      select: fragment("(?->>'scan_id')::bigint", j.args)
+    )
+    |> Repo.all()
+    |> MapSet.new()
+  end
+
+  defp active_read_job?(%Scan{id: id}) do
+    Repo.exists?(
+      from j in Oban.Job,
+        where:
+          j.worker == ^Oban.Worker.to_string(ReadWorker) and
+            j.state in ^@active_read_job_states and
+            fragment("?->>'scan_id' = ?", j.args, ^Integer.to_string(id))
+    )
+  end
 
   @doc """
   Deletes an unposted scan with its pages and files.
@@ -179,17 +243,44 @@ defmodule Chathams.Scans do
   A posted or expired scan returns `{:error, :posted}` and is left untouched.
   """
   @spec delete_scan(Scan.t()) :: {:ok, Scan.t()} | {:error, :posted | term()}
-  def delete_scan(%Scan{} = scan) do
-    if Scan.unposted?(scan) do
-      scan = Repo.preload(scan, pages: from(p in Page, order_by: p.number))
+  def delete_scan(%Scan{id: id}) do
+    result =
+      Repo.transaction(fn ->
+        case lock_scan(id) do
+          nil -> {:error, :not_found}
+          locked -> delete_locked(locked)
+        end
+      end)
 
-      with :ok <- Storage.delete_many(files(scan)) do
-        {:ok, _deleted} = Repo.delete(scan)
+    case result do
+      {:ok, {:ok, scan}} ->
         broadcast_change(scan)
         {:ok, scan}
-      end
-    else
-      {:error, :posted}
+
+      {:ok, {:error, reason}} ->
+        {:error, reason}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp delete_locked(locked) do
+    locked = Repo.preload(locked, pages: from(p in Page, order_by: p.number))
+
+    if Scan.unposted?(locked),
+      do: delete_files(locked),
+      else: {:error, :posted}
+  end
+
+  defp delete_files(locked) do
+    case Storage.delete_many(files(locked)) do
+      :ok ->
+        {:ok, _deleted} = Repo.delete(locked)
+        {:ok, locked}
+
+      {:error, reason} ->
+        Repo.rollback(reason)
     end
   end
 
@@ -228,19 +319,46 @@ defmodule Chathams.Scans do
     case expire_scan(scan) do
       {:ok, expired} -> %{result | expired: [expired | result.expired]}
       {:error, reason} -> %{result | failed: [{scan, reason} | result.failed]}
+      :skipped -> result
     end
   end
 
   defp expire_scan(scan) do
-    scan = Repo.preload(scan, :pages)
+    result =
+      Repo.transaction(fn ->
+        case lock_scan(scan.id) do
+          %Scan{status: "posted"} = locked -> expire_locked(locked)
+          _ -> :skipped
+        end
+      end)
 
-    with :ok <- Storage.delete_many(files(scan)),
-         {:ok, expired} <-
-           scan
-           |> Ecto.Changeset.change(status: "expired", files_expired_at: now())
-           |> Repo.update() do
-      broadcast_change(expired)
-      {:ok, expired}
+    case result do
+      {:ok, {:expired, expired}} ->
+        broadcast_change(expired)
+        {:ok, expired}
+
+      {:ok, :skipped} ->
+        :skipped
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp expire_locked(locked) do
+    locked = Repo.preload(locked, :pages)
+
+    case Storage.delete_many(files(locked)) do
+      :ok ->
+        expired =
+          locked
+          |> Ecto.Changeset.change(status: "expired", files_expired_at: now())
+          |> Repo.update!()
+
+        {:expired, expired}
+
+      {:error, reason} ->
+        Repo.rollback(reason)
     end
   end
 
@@ -293,8 +411,7 @@ defmodule Chathams.Scans do
         store_reading(scan, pages, keys)
 
       {:error, reason, keys} ->
-        Storage.delete_many(keys)
-        record_failure(scan, "Could not store the scan files: #{inspect(reason)}")
+        fail_reading(scan, "Could not store the scan files: #{inspect(reason)}", keys)
         :ok
     end
   end
@@ -302,29 +419,46 @@ defmodule Chathams.Scans do
   @doc false
   @spec record_reading_failure(Scan.t(), term()) :: :ok
   def record_reading_failure(%Scan{} = scan, reason) do
-    record_failure(scan, reading_error(reason))
+    fail_reading(scan, reading_error(reason), [])
     :ok
   end
 
-  # The admin may delete the scan while its job is reading. Check it still
-  # exists before inserting pages, and clean the written files when it is gone.
+  # Every attempt of a scan writes the same keys, so a late attempt must not
+  # delete the keys of a scan that still needs them (in review or posted), and
+  # must delete the keys it wrote for an expired, failed or deleted scan so
+  # those do not regain files. The row lock makes that decision against the
+  # current status.
   defp store_reading(scan, pages, keys) do
-    case Repo.get(Scan, scan.id) do
-      nil ->
-        Storage.delete_many(keys)
+    result =
+      Repo.transaction(fn ->
+        case lock_scan(scan.id) do
+          nil ->
+            Storage.delete_many(keys)
+            :deleted
+
+          %Scan{status: "reading"} = locked ->
+            store_pages(locked, pages)
+
+          %Scan{status: status} when status in ["in_review", "posted"] ->
+            {:skipped, status}
+
+          %Scan{status: status} ->
+            Storage.delete_many(keys)
+            {:skipped, status}
+        end
+      end)
+
+    case result do
+      {:ok, {:stored, stored}} ->
+        broadcast_change(stored)
         :ok
 
-      _scan ->
-        case insert_pages(scan, pages) do
-          {:ok, scan} ->
-            broadcast_change(scan)
-            :ok
+      {:ok, _skipped} ->
+        :ok
 
-          {:error, reason} ->
-            Storage.delete_many(keys)
-            record_failure(scan, "Could not store the reading: #{inspect(reason)}")
-            :ok
-        end
+      {:error, reason} ->
+        fail_reading(scan, "Could not store the reading: #{inspect(reason)}", keys)
+        :ok
     end
   end
 
@@ -352,7 +486,7 @@ defmodule Chathams.Scans do
         {:ok, scan}
 
       {:error, reason} ->
-        failed = record_failure(scan, "Could not start reading: #{inspect(reason)}")
+        failed = fail_reading(scan, "Could not start reading: #{inspect(reason)}", [])
         {:ok, failed || scan}
     end
   end
@@ -370,16 +504,45 @@ defmodule Chathams.Scans do
     |> Oban.insert()
   end
 
-  # Returns the failed scan, or nil when it was deleted while the job ran.
-  defp record_failure(%Scan{id: id} = scan, message) do
-    if Repo.get(Scan, id) do
-      scan =
-        scan
-        |> Ecto.Changeset.change(status: "failed", read_error: message)
-        |> Repo.update!()
+  defp lock_scan(id) do
+    Repo.one(from s in Scan, where: s.id == ^id, lock: "FOR UPDATE")
+  end
 
-      broadcast_change(scan)
-      scan
+  # Only a scan still reading may become failed; a late attempt must not
+  # overwrite a newer status. Keys written by this attempt are dropped under
+  # the same lock except when the scan still needs its files. Returns the
+  # failed scan, or nil when the scan was gone or had moved on.
+  defp fail_reading(%Scan{id: id}, message, keys) do
+    result =
+      Repo.transaction(fn ->
+        case lock_scan(id) do
+          nil ->
+            Storage.delete_many(keys)
+            nil
+
+          %Scan{status: "reading"} = locked ->
+            Storage.delete_many(keys)
+
+            locked
+            |> Ecto.Changeset.change(status: "failed", read_error: message)
+            |> Repo.update!()
+
+          %Scan{status: status} when status in ["in_review", "posted"] ->
+            nil
+
+          %Scan{} ->
+            Storage.delete_many(keys)
+            nil
+        end
+      end)
+
+    case result do
+      {:ok, %Scan{} = failed} ->
+        broadcast_change(failed)
+        failed
+
+      {:ok, nil} ->
+        nil
     end
   end
 
@@ -440,14 +603,19 @@ defmodule Chathams.Scans do
     cells ++ boxes
   end
 
-  defp insert_pages(scan, pages) do
-    Repo.transaction(fn ->
-      Enum.each(pages, &insert_page(scan, &1))
+  defp store_pages(scan, pages) do
+    Enum.each(pages, &insert_page(scan, &1))
 
+    updated =
       scan
-      |> Ecto.Changeset.change(status: "in_review", page_count: length(pages), read_error: nil)
+      |> Ecto.Changeset.change(
+        status: "in_review",
+        page_count: length(pages),
+        read_error: nil
+      )
       |> Repo.update!()
-    end)
+
+    {:stored, updated}
   end
 
   defp insert_page(scan, %PageRead{} = page) do

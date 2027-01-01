@@ -124,7 +124,7 @@ defmodule ChathamsWeb.Admin.ScanReviewLiveTest do
     conn: conn,
     staff: staff
   } do
-    scan = scan_fixture(%{original_file_name: "fresh.pdf"})
+    scan = scan_fixture(%{original_file_name: "fresh.pdf", status: "reading"})
 
     :ok =
       Scans.record_reading(scan, [
@@ -196,17 +196,17 @@ defmodule ChathamsWeb.Admin.ScanReviewLiveTest do
       ]
     end
 
-    earlier = scan_fixture(%{original_file_name: "earlier.pdf"})
+    earlier = scan_fixture(%{original_file_name: "earlier.pdf", status: "reading"})
     :ok = Scans.record_reading(earlier, [page(1, [row(1, staff.sid, boxes.())])])
     {:ok, _earlier} = Ledger.ingest_scan(Scans.get_scan_with_pages!(earlier.id))
 
-    later = scan_fixture(%{original_file_name: "later.pdf"})
+    later = scan_fixture(%{original_file_name: "later.pdf", status: "reading"})
     :ok = Scans.record_reading(later, [page(1, [row(1, staff.sid, boxes.())])])
     later
   end
 
   defp ingested(reads) do
-    scan = scan_fixture()
+    scan = scan_fixture(%{status: "reading"})
     :ok = Scans.record_reading(scan, reads)
     {:ok, scan} = Ledger.ingest_scan(Scans.get_scan_with_pages!(scan.id))
     scan

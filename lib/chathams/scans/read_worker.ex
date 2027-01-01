@@ -7,11 +7,20 @@ defmodule Chathams.Scans.ReadWorker do
   admin can retry or delete it; the job returns `:ok` so Oban does not retry
   behind the admin's back.
 
+  The few attempts let Oban Lifeline make a job available again when the node
+  is killed or redeployed while it is executing. Repeating the job is safe: it
+  does nothing unless the scan is still `reading`, and the pages and status
+  change in one transaction. When the last attempt is interrupted the job is
+  discarded and an admin can retry the still `reading` scan because no reading
+  job is live.
+
   The reader module is configurable (`config :chathams, :scan_reader`) so a
   test can stub the PDF reader without touching the reader itself.
   """
 
-  use Oban.Worker, queue: :scan_reading, max_attempts: 1
+  @max_attempts 3
+
+  use Oban.Worker, queue: :scan_reading, max_attempts: @max_attempts
 
   alias Chathams.Scan.Reader
   alias Chathams.Scans
@@ -21,7 +30,8 @@ defmodule Chathams.Scans.ReadWorker do
   @impl Oban.Worker
   def perform(%Oban.Job{args: %{"scan_id" => scan_id}}) do
     case Scans.get_scan(scan_id) do
-      %Scan{} = scan -> read(scan)
+      %Scan{status: "reading"} = scan -> read(scan)
+      %Scan{} -> :ok
       nil -> :ok
     end
   end
