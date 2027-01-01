@@ -1341,10 +1341,23 @@ defmodule Chathams.Ledger do
       purchase_total: sum_amounts(purchases),
       cash_payments: length(cash),
       cash_total: sum_amounts(cash),
-      staff: posting |> Enum.uniq_by(fn {row, _, _} -> row.staff_sid || row.id end) |> length(),
+      staff: count_changed_balances(posting),
       excluded_pages: Enum.map(excluded, & &1.page)
     }
   end
+
+  # A staff member who paid in cash for everything they bought keeps the same
+  # balance. Rows without a staff member yet count as one person each.
+  defp count_changed_balances(posting) do
+    posting
+    |> Enum.group_by(fn {row, _box, _amount} -> row.staff_sid || row.id end, &balance_change/1)
+    |> Enum.count(fn {_owner, changes} ->
+      not Decimal.equal?(Enum.reduce(changes, &Decimal.add/2), 0)
+    end)
+  end
+
+  defp balance_change({_row, %Purchase{}, amount}), do: amount
+  defp balance_change({_row, %CashPaidBoxRead{}, amount}), do: Decimal.negate(amount)
 
   @doc """
   Saves a typed amount into a box that was read as empty, so it posts.

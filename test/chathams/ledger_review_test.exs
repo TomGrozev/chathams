@@ -67,6 +67,21 @@ defmodule Chathams.LedgerReviewTest do
     assert [%{number: 2}] = summary.excluded_pages
   end
 
+  test "will_post/1 counts only staff whose balance changes" do
+    [even, owing] = [staff_fixture(), staff_fixture()]
+
+    scan =
+      ingested([
+        page(1, [
+          row(1, even.sid, [box(:price_box, 1, "5.00"), box(:cash_paid_box, 1, "5.00")]),
+          row(2, owing.sid, [box(:price_box, 1, "5.00")]),
+          row(3, owing.sid, [box(:price_box, 1, "1.00")])
+        ])
+      ])
+
+    assert Ledger.will_post(scan).staff == 1
+  end
+
   test "add_box_amount/5 fills a box read as empty and it posts" do
     staff = staff_fixture()
     scan = ingested([page(1, [row(1, staff.sid, [box(:price_box, 1, "1.00")])])])

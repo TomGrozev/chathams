@@ -474,8 +474,9 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
           <p>
             This posts: {purchase_count(@will_post.purchases)}, {Money.format(
               @will_post.purchase_total
-            )}; {cash_payment_count(@will_post.cash_payments)}; balances change for {@will_post.staff} staff.
+            )}; {cash_payment_count(@will_post.cash_payments)}, {Money.format(@will_post.cash_total)}; balances change for {@will_post.staff} staff.
           </p>
+          <p id="post-excluded">Excluded pages: {excluded_text(@will_post.excluded_pages)}</p>
           <ul :if={@blockers != []} id="post-blockers" class="text-error text-sm">
             <li :for={blocker <- @blockers}>{blocker_text(blocker)}</li>
           </ul>

@@ -316,6 +316,30 @@ defmodule ChathamsWeb.Admin.ScanReviewLiveTest do
     assert has_element?(view, "#amount-form input[name=ref][value='p-#{ctx.b2.id}']")
   end
 
+  test "the Post dialog gives both totals, the changed balances and the excluded pages", %{
+    conn: conn,
+    staff: staff
+  } do
+    boxes = [box(:price_box, 1, "4.30"), box(:cash_paid_box, 1, "5.00")]
+
+    scan =
+      ingested([
+        page(1, [row(1, staff.sid, boxes)]),
+        page(2, [row(1, staff.sid, [box(:price_box, 1, "9.00")])])
+      ])
+
+    [_first, %{page: page}] = Ledger.list_review_pages(scan)
+    {:ok, _page} = Ledger.exclude_page(scan, page, :blank_page)
+
+    {:ok, view, _html} = live(conn, "/admin/scans/#{scan.id}/review")
+    view |> element("#post-scan") |> render_click()
+
+    assert has_element?(view, "#post-dialog", "1 purchase, $4.30")
+    assert has_element?(view, "#post-dialog", "1 cash payment, $5.00")
+    assert has_element?(view, "#post-dialog", "balances change for 1 staff")
+    assert has_element?(view, "#post-excluded", "Page 2")
+  end
+
   defp row_owner(scan, row_id) do
     Enum.find_value(Ledger.list_review_pages(scan), fn %{rows: rows} ->
       Enum.find_value(rows, fn %{row: row} -> row.id == row_id && row.staff_sid end)
