@@ -38,6 +38,17 @@ defmodule Chathams.ProductsTest do
              ] = Products.list_price_list()
     end
 
+    test "puts uncategorised products in the one Other group" do
+      product_fixture(%{name: "Salt", category: nil})
+      product_fixture(%{name: "Olives", category: "Other"})
+      product_fixture(%{name: "Bread", category: "Bakery"})
+
+      assert [
+               {"Bakery", [%Product{name: "Bread"}]},
+               {"Other", [%Product{name: "Olives"}, %Product{name: "Salt"}]}
+             ] = Products.list_price_list()
+    end
+
     test "returns no groups when no product is available" do
       product_fixture(%{available: false})
 

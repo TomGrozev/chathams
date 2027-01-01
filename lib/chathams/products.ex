@@ -43,16 +43,16 @@ defmodule Chathams.Products do
   Returns the price list for the poster: available products only, grouped by
   category, then name.
 
-  The group key is the category text. Products with no category are grouped
-  under `"Other"`.
+  The group key is the category text. Products with no category share the
+  `"Other"` group.
   """
   @spec list_price_list() :: [{String.t(), [Product.t()]}]
   def list_price_list do
     Product
     |> where([p], p.available)
-    |> order_by([p], asc_nulls_last: p.category, asc: p.name)
+    |> order_by([p], asc: fragment("COALESCE(?, 'Other')", p.category), asc: p.name)
     |> Repo.all()
-    |> Enum.chunk_by(& &1.category)
+    |> Enum.chunk_by(&group_name/1)
     |> Enum.map(fn [first | _] = products -> {group_name(first), products} end)
   end
 
