@@ -71,7 +71,8 @@ The full contract lives in `config/runtime.exs`; the non-obvious parts are:
 - `PHX_HOST` is the public host name in links and emails. The container expects
   TLS to terminate in front of it and generates `https` URLs.
 - `TIME_ZONE` (default `Etc/UTC`) is the IANA zone for reminders and other
-  scheduled work.
+  scheduled work. The daily cron jobs run in it, so the 08:00 reminder runs at
+  08:00 local time.
 - `DIRECTORY_SID_ATTRIBUTE` (default `sAMAccountName`) is read once and used
   for both the Directory search and sign-in.
 - AD FS is optional as a group: leave `ADFS_ISSUER` unset for local password

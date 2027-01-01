@@ -26,6 +26,23 @@ defmodule Chathams.RuntimeConfig do
     end
   end
 
+  @doc """
+  Puts `time_zone` in every Oban Cron plugin's options.
+
+  Oban reads the time zone from the Cron plugin and drops a top-level Oban
+  `:timezone` when the crontab lives in the plugin.
+  """
+  @spec cron_time_zone([term()], String.t()) :: [term()]
+  def cron_time_zone(plugins, time_zone) do
+    Enum.map(plugins, fn
+      {plugin, options} when plugin in [Oban.Cron, Oban.Plugins.Cron] ->
+        {plugin, Keyword.put(options, :timezone, time_zone)}
+
+      plugin ->
+        plugin
+    end)
+  end
+
   defp smtp_options(env) do
     relay = required_env(env, "SMTP_RELAY")
     username = env_value(env, "SMTP_USERNAME")

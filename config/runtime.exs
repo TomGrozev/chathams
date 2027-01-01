@@ -76,7 +76,8 @@ if config_env() == :prod do
   # TIME_ZONE defaults to Etc/UTC. Reminders and other scheduled work use it,
   # and Elixir uses it for time zone conversion (`Tz.TimeZoneDatabase` is set
   # in config/config.exs). Use an IANA name such as Europe/London.
-  config :chathams, :time_zone, optional_env.("TIME_ZONE", "Etc/UTC")
+  time_zone = optional_env.("TIME_ZONE", "Etc/UTC")
+  config :chathams, :time_zone, time_zone
 
   # ## Directory
   #
@@ -194,11 +195,18 @@ if config_env() == :prod do
   # ## Background jobs
   #
   # Oban owns background work. Reading a scan runs here, two jobs per host,
-  # and the daily expiry and reminder runs have their own single queue.
+  # and the daily expiry and reminder runs have their own single queue. Oban
+  # reads the Cron time zone from the plugin options, where the crontab sits.
+  cron_plugins =
+    Chathams.RuntimeConfig.cron_time_zone(
+      Keyword.get(Application.get_env(:chathams, Oban, []), :plugins, []),
+      time_zone
+    )
+
   config :chathams, Oban,
     repo: Chathams.Repo,
-    timezone: optional_env.("TIME_ZONE", "Etc/UTC"),
-    queues: [scan_reading: 2, scan_expiry: 1, reminders: 1]
+    queues: [scan_reading: 2, scan_expiry: 1, reminders: 1],
+    plugins: cron_plugins
 
   config :chathams, :dns_cluster_query, System.get_env("DNS_CLUSTER_QUERY")
 

@@ -56,4 +56,36 @@ defmodule Chathams.RuntimeConfigTest do
              ]
     end
   end
+
+  describe "cron_time_zone/2" do
+    test "schedules the Cron plugin in the given time zone" do
+      plugins = [
+        {Oban.Plugins.Cron, crontab: [{"0 8 * * *", Chathams.Reminders.Worker}]}
+      ]
+
+      assert [{Oban.Plugins.Cron, plugin_options}] =
+               RuntimeConfig.cron_time_zone(plugins, "Pacific/Auckland")
+
+      assert plugin_options[:timezone] == "Pacific/Auckland"
+
+      conf =
+        Oban.Config.new(
+          repo: Chathams.Repo,
+          queues: [],
+          plugins: RuntimeConfig.cron_time_zone(plugins, "Pacific/Auckland")
+        )
+
+      assert [{Oban.Cron, cron_options}] = conf.plugins
+      assert cron_options[:timezone] == "Pacific/Auckland"
+
+      pid = start_supervised!({Oban.Cron, [conf: conf] ++ cron_options})
+      state = :sys.get_state(pid)
+
+      assert state.timezone == "Pacific/Auckland"
+
+      assert Enum.all?(state.crontab, fn {_expr, _parsed, _worker, _options, zone} ->
+               zone == "Pacific/Auckland"
+             end)
+    end
+  end
 end

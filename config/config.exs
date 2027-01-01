@@ -42,9 +42,9 @@ config :chathams, Chathams.Storage,
   root: Path.expand("../tmp/scan_storage", __DIR__)
 
 # Oban owns background work. Queues are here so dev and test start; deploy
-# config sets the time zone and the production queue sizes. Scan expiry and
-# reminders run once a day; a test replaces the crontab with no plugins so
-# nothing fires.
+# config sets the Cron plugin's time zone and the production queue sizes. Scan
+# expiry and reminders run once a day; a test replaces the crontab with no
+# plugins so nothing fires.
 config :chathams, Oban,
   repo: Chathams.Repo,
   queues: [scan_reading: 2, scan_expiry: 1, reminders: 1],
