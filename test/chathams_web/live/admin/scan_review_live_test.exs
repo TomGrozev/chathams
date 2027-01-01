@@ -1,3 +1,13 @@
+defmodule ChathamsWeb.Admin.ScanReviewLiveTest.UnavailableDirectory do
+  @behaviour Chathams.Directory
+
+  @impl true
+  def search(_query), do: {:error, :unavailable}
+
+  @impl true
+  def lookup(_sid), do: {:error, :unavailable}
+end
+
 defmodule ChathamsWeb.Admin.ScanReviewLiveTest do
   # Not async: the shared DB sandbox lets the LiveView process read and write
   # through the same connection as the test.
@@ -5,9 +15,11 @@ defmodule ChathamsWeb.Admin.ScanReviewLiveTest do
 
   import Phoenix.LiveViewTest
   import Chathams.AccountsFixtures
+  import Chathams.DirectoryFixtures
   import Chathams.ScansFixtures
 
   alias Chathams.Ledger
+  alias Chathams.Repo
   alias Chathams.Scan.{BoxRead, PageRead, RowRead}
   alias Chathams.Scans
 
@@ -136,6 +148,32 @@ defmodule ChathamsWeb.Admin.ScanReviewLiveTest do
     assert has_element?(view, "#flags-left", "1 flag left")
     assert has_element?(view, "#box-characters", "0.50")
     assert Decimal.equal?(Ledger.will_post(scan).purchase_total, "2.10")
+  end
+
+  test "a scan address that is not a number answers like a missing scan", %{conn: conn} do
+    assert_raise Ecto.NoResultsError, fn ->
+      live(conn, "/admin/scans/not-a-number/review")
+    end
+  end
+
+  test "excluding a page that no longer exists shows an error and reloads the scan", ctx do
+    {:ok, view, _html} = live(ctx.conn, "/admin/scans/#{ctx.scan.id}/review")
+
+    render_click(view, "exclude_page", %{
+      "exclusion" => %{"page" => "999999", "reason" => "blank_page", "note" => ""}
+    })
+
+    assert render(view) =~ "That page no longer exists on this scan."
+    assert has_element?(view, "#page-1")
+  end
+
+  test "including a page that no longer exists shows an error and reloads the scan", ctx do
+    {:ok, view, _html} = live(ctx.conn, "/admin/scans/#{ctx.scan.id}/review")
+
+    render_click(view, "include_page", %{"page" => "999999"})
+
+    assert render(view) =~ "That page no longer exists on this scan."
+    assert has_element?(view, "#page-1")
   end
 
   test "a duplicate page names the scan it matches and the compare view decides it", %{
@@ -545,6 +583,54 @@ defmodule ChathamsWeb.Admin.ScanReviewLiveTest do
              "#posted-banner",
              "Page 1 is excluded, with nothing left to settle."
            )
+  end
+
+  test "a failed Directory import shows its error on the row card", %{conn: conn} do
+    {scan, _row} = scan_with_unmatched_row()
+    entry_fixture(%{sid: "NEW0002", first_name: "", last_name: "Li"})
+    {:ok, view, _html} = live(conn, "/admin/scans/#{scan.id}/review")
+
+    view |> form("#owner-search", %{query: "NEW0002"}) |> render_change()
+    view |> element("#owner-0") |> render_click()
+
+    assert has_element?(view, "#row-error", "first_name can't be blank")
+  end
+
+  test "a failed staff match shows its error on the row card", %{conn: conn} do
+    newcomer = staff_fixture()
+    {scan, row} = scan_with_unmatched_row()
+    {:ok, view, _html} = live(conn, "/admin/scans/#{scan.id}/review")
+
+    view |> form("#owner-search", %{query: newcomer.sid}) |> render_change()
+    assert has_element?(view, "#owner-0", newcomer.sid)
+    Repo.delete!(newcomer)
+
+    view |> element("#owner-0") |> render_click()
+
+    assert has_element?(view, "#row-error")
+    assert row_owner(scan, row.id) == nil
+  end
+
+  test "the owner search says when the Directory is unavailable and keeps local staff", %{
+    conn: conn,
+    staff: staff
+  } do
+    {scan, _row} = scan_with_unmatched_row()
+    config = Application.fetch_env!(:chathams, Chathams.Directory)
+
+    Application.put_env(
+      :chathams,
+      Chathams.Directory,
+      Keyword.put(config, :adapter, ChathamsWeb.Admin.ScanReviewLiveTest.UnavailableDirectory)
+    )
+
+    on_exit(fn -> Application.put_env(:chathams, Chathams.Directory, config) end)
+
+    {:ok, view, _html} = live(conn, "/admin/scans/#{scan.id}/review")
+    view |> form("#owner-search", %{query: staff.sid}) |> render_change()
+
+    assert has_element?(view, "#directory-unavailable", "The Directory is unavailable")
+    assert has_element?(view, "#owner-0", staff.sid)
   end
 
   defp scan_with_unmatched_row do

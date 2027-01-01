@@ -72,7 +72,7 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
 
   @impl Phoenix.LiveView
   def mount(%{"id" => id} = params, _session, socket) do
-    scan = Scans.get_scan_for_review!(String.to_integer(id))
+    scan = Scans.get_scan_for_review!(scan_id(id))
     :ok = Ledger.ensure_ingested(scan)
     settings = Settings.get()
 
@@ -87,7 +87,14 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
         }
       )
       |> assign(will_post_open: true, post_confirm: false, blockers: [], exclude: nil)
-      |> assign(owner_query: "", owners: [], owners_replaced?: false, amount_error: nil)
+      |> assign(
+        owner_query: "",
+        owners: [],
+        owners_replaced?: false,
+        directory_unavailable?: false,
+        amount_error: nil,
+        row_error: nil
+      )
       |> load()
 
     {:ok, open_first(socket, params["page"])}
@@ -393,9 +400,11 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
               empty_text={@empty_text}
               draft={@draft}
               amount_error={@amount_error}
+              row_error={@row_error}
               owners={@owners}
               owner_query={@owner_query}
               owners_replaced?={@owners_replaced?}
+              directory_unavailable?={@directory_unavailable?}
               missed_amount_ref={@missed_amount_ref}
               staff_form={@staff_form}
               flag={@flag}
@@ -624,9 +633,11 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
   attr :empty_text, :string, doc: "what to do next when no item is open"
   attr :draft, :string
   attr :amount_error, :string
+  attr :row_error, :string
   attr :owners, :list
   attr :owner_query, :string
   attr :owners_replaced?, :boolean, doc: "whether Enter just replaced the owners on screen"
+  attr :directory_unavailable?, :boolean, doc: "whether the Directory search failed"
 
   attr :missed_amount_ref, :string,
     default: nil,
@@ -759,6 +770,7 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
     <p id="row-owner" class="rv-card-text">
       {row_name(@row)}, <span class="font-mono">{@row.staff_sid || @row.sid}</span>
     </p>
+    <p :if={@row_error} id="row-error" class="text-sm text-error">{@row_error}</p>
     <p :if={@missed_amount_ref} id="row-without-amounts" class="rv-card-text">
       This row has no amounts, so there is no staff member to match.
     </p>
@@ -773,6 +785,9 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
       Enter a missed amount
     </button>
     <div :if={@open? and is_nil(@missed_amount_ref)} class="space-y-3">
+      <p :if={@directory_unavailable?} id="directory-unavailable" role="alert" class="rv-card-text">
+        The Directory is unavailable. Showing local staff only.
+      </p>
       <.form
         for={%{}}
         id="owner-search"
@@ -792,7 +807,7 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
           autocomplete="off"
         />
         <p id="owner-search-hint" role="status" class="text-xs text-base-content/70">
-          {owner_search_hint(@owners_replaced?, @owners)}
+          {owner_search_hint(@owners_replaced?, @owners, @directory_unavailable?)}
         </p>
       </.form>
       <ul id="owners" class="space-y-1">
@@ -1103,6 +1118,9 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
         {:ok, _page} ->
           {:noreply, socket |> assign(exclude: nil) |> load() |> advance()}
 
+        {:error, :not_found} ->
+          {:noreply, page_missing(socket)}
+
         {:error, :note_required} ->
           errors = [note: {"Describe the reason.", []}]
 
@@ -1112,31 +1130,39 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
            )}
       end
     else
-      _missing -> {:noreply, assign(socket, exclude: nil)}
+      nil -> {:noreply, page_missing(socket)}
+      _invalid_reason -> {:noreply, assign(socket, exclude: nil)}
     end
   end
 
   def handle_event("include_page", %{"page" => page_id}, socket) do
-    page = find_page(socket.assigns.pages, page_id)
+    case find_page(socket.assigns.pages, page_id) do
+      nil ->
+        {:noreply, page_missing(socket)}
 
-    case Ledger.include_page(socket.assigns.scan, page,
-           audit_context: socket.assigns.audit_context
-         ) do
-      {:ok, page} ->
-        {:noreply, included(socket, page)}
+      page ->
+        case Ledger.include_page(socket.assigns.scan, page,
+               audit_context: socket.assigns.audit_context
+             ) do
+          {:ok, page} ->
+            {:noreply, included(socket, page)}
 
-      {:error, {:blocked, _blockers}} ->
-        socket = reload(socket)
-        left = page_flags(socket.assigns.flags, page)
-        first = List.first(left)
+          {:error, :not_found} ->
+            {:noreply, page_missing(socket)}
 
-        {:noreply,
-         socket
-         |> put_flash(:error, still_excluded_text(page, left))
-         |> select(first && flag_ref(first))}
+          {:error, {:blocked, _blockers}} ->
+            socket = reload(socket)
+            left = page_flags(socket.assigns.flags, page)
+            first = List.first(left)
 
-      {:error, _reason} ->
-        {:noreply, put_flash(socket, :error, "The page could not be included.")}
+            {:noreply,
+             socket
+             |> put_flash(:error, still_excluded_text(page, left))
+             |> select(first && flag_ref(first))}
+
+          {:error, _reason} ->
+            {:noreply, put_flash(socket, :error, "The page could not be included.")}
+        end
     end
   end
 
@@ -1186,6 +1212,13 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
   # Another admin may have posted the scan since this screen opened.
   defp reload(socket) do
     socket |> assign(scan: Scans.get_scan_for_review!(socket.assigns.scan.id)) |> load()
+  end
+
+  defp page_missing(socket) do
+    socket
+    |> assign(exclude: nil)
+    |> put_flash(:error, "That page no longer exists on this scan.")
+    |> reload()
   end
 
   defp included(socket, page) do
@@ -1283,9 +1316,11 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
         ref: current && ref,
         draft: draft_for(current),
         amount_error: nil,
+        row_error: nil,
         owner_query: "",
         owners: [],
         owners_replaced?: false,
+        directory_unavailable?: false,
         staff_form: staff_form_for(current)
       )
 
@@ -1302,10 +1337,14 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
   end
 
   defp search_owners(socket, query) do
+    %{owners: owners, directory_unavailable?: directory_unavailable} =
+      Ledger.search_row_owners(query)
+
     assign(socket,
       owner_query: query,
-      owners: Ledger.find_row_owners(query),
-      owners_replaced?: false
+      owners: owners,
+      owners_replaced?: false,
+      directory_unavailable?: directory_unavailable
     )
   end
 
@@ -1375,7 +1414,19 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
         :directory -> Ledger.import_row_from_directory(socket.assigns.scan, row, owner.entry)
       end
 
-    decided(socket, result)
+    case result do
+      {:error, %Ecto.Changeset{} = changeset} ->
+        {:noreply, assign(socket, row_error: changeset_message(changeset))}
+
+      _result ->
+        decided(socket, result)
+    end
+  end
+
+  defp changeset_message(changeset) do
+    changeset
+    |> Ecto.Changeset.traverse_errors(fn {message, _opts} -> message end)
+    |> Enum.map_join(", ", fn {field, messages} -> "#{field} #{Enum.join(messages, ", ")}" end)
   end
 
   defp commit_box(scan, box, amount) do
@@ -1505,9 +1556,18 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
 
   defp current_flag(flags, ref), do: Enum.find(flags, &(flag_ref(&1) == ref))
 
+  defp scan_id(id) do
+    case Integer.parse(id) do
+      {number, ""} -> number
+      _not_a_number -> -1
+    end
+  end
+
   defp find_page(pages, id) do
-    id = String.to_integer(id)
-    Enum.find_value(pages, fn %{page: page} -> page.id == id && page end)
+    case Integer.parse(to_string(id)) do
+      {number, ""} -> Enum.find_value(pages, fn %{page: page} -> page.id == number && page end)
+      _not_a_number -> nil
+    end
   end
 
   ## Crops
@@ -1667,12 +1727,16 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
 
   defp sid_guess(_row), do: ""
 
-  defp owner_search_hint(true, []), do: "No staff or Directory entry matches this text."
+  defp owner_search_hint(true, [], true), do: "No local staff matches this text."
 
-  defp owner_search_hint(true, _owners),
+  defp owner_search_hint(true, [], _directory_unavailable),
+    do: "No staff or Directory entry matches this text."
+
+  defp owner_search_hint(true, _owners, _directory_unavailable),
     do: "These results are new. Press Enter again to match the first result."
 
-  defp owner_search_hint(false, _owners), do: "Press Enter to match the first result."
+  defp owner_search_hint(false, _owners, _directory_unavailable),
+    do: "Press Enter to match the first result."
 
   defp flag_label(%Flag{kind: kind} = flag), do: "#{@groups[kind].label}: #{flag_place(flag)}"
 

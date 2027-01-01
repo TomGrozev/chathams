@@ -1823,6 +1823,49 @@ defmodule Chathams.LedgerTest do
       assert Decimal.equal?(Ledger.balance(staff), Decimal.new("16.00"))
     end
 
+    test "including a posted page asks again when its duplicate was excluded" do
+      staff = staff_fixture()
+      reads = [page(1, [printed_row(1, staff.sid, boxes: three_price_boxes())])]
+
+      assert {:ok, first} = Ledger.ingest_scan(scan_with(reads, %{original_file_name: "a.pdf"}))
+      assert {:ok, _first} = Ledger.post_scan(first)
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("6.00"))
+
+      assert {:ok, second} = Ledger.ingest_scan(scan_with(reads, %{original_file_name: "b.pdf"}))
+      assert [%Flag{duplicate: duplicate, page: page}] = Ledger.list_flags(second)
+      assert {:ok, _} = Ledger.decide_duplicate(second, duplicate, :exclude)
+      assert {:ok, posted} = Ledger.post_scan(second)
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("6.00"))
+
+      assert {:error, {:blocked, blockers}} =
+               Ledger.include_page(posted, Repo.get!(Page, page.id))
+
+      assert Enum.any?(blockers, &match?({:undecided_duplicate, _flag}, &1))
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("6.00"))
+
+      duplicate = Repo.get!(Chathams.Ledger.DuplicateFlag, duplicate.id)
+      assert duplicate.decision == nil
+      assert {:ok, _flag} = Ledger.decide_duplicate(posted, duplicate, :keep)
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("12.00"))
+    end
+
+    test "including a page again keeps a duplicate Keep decision" do
+      staff = staff_fixture()
+      reads = [page(1, [printed_row(1, staff.sid, boxes: three_price_boxes())])]
+
+      assert {:ok, _first} = Ledger.ingest_scan(scan_with(reads, %{original_file_name: "a.pdf"}))
+      assert {:ok, second} = Ledger.ingest_scan(scan_with(reads, %{original_file_name: "b.pdf"}))
+      assert [%Flag{duplicate: duplicate, page: page}] = Ledger.list_flags(second)
+      assert {:ok, _} = Ledger.decide_duplicate(second, duplicate, :keep)
+      assert {:ok, _excluded} = Ledger.exclude_page(second, page, :blank_page)
+
+      assert {:ok, %Page{excluded_at: nil}} =
+               Ledger.include_page(second, Repo.get!(Page, page.id))
+
+      assert Ledger.list_flags(second) == []
+      assert Repo.get!(Chathams.Ledger.DuplicateFlag, duplicate.id).decision == "keep"
+    end
+
     test "keeps boxes and rows read-only on a page excluded after Post" do
       staff = staff_fixture()
       other = staff_fixture()

@@ -664,12 +664,14 @@ defmodule Chathams.Ledger do
   @doc """
   Includes an excluded page again.
 
-  The page counts in every report again. On a scan still in review its
-  duplicate flags reopen without a decision; on a posted scan the decisions
-  stay, so a page can be excluded and included again.
+  The page counts in every report again. Including asks the admin again about
+  any duplicate pair where both pages now count: an earlier Exclude decision
+  reopens and, on a posted scan, blocks the inclusion until decided. A Keep
+  decision stands, so a page an admin judged different is not asked again; a
+  page can be excluded and included again.
 
   Including runs duplicate detection for the page against every readable page
-  before the gates, before and after Post. A new duplicate flag therefore
+  before the gates, before and after Post. An open duplicate flag therefore
   blocks a posted scan's inclusion with `{:error, {:blocked, blockers}}` until
   an admin decides it; the flag stays on the excluded page. The inclusion is
   also refused when the page cannot pass the Post gates (an open flag, a row
@@ -727,22 +729,12 @@ defmodule Chathams.Ledger do
         }
 
         with {:ok, page} <- Repo.update(Page.changeset(page, attrs)) do
-          reopen_duplicate_flags(scan, page)
           restore_posted_page!(scan, page, audit_context)
           Audit.log!(audit_context, "app.page_included", %{page_id: page.id})
           {:ok, page}
         end
     end
   end
-
-  defp reopen_duplicate_flags(%Scan{status: status}, page) when status not in @posted_statuses do
-    Repo.update_all(
-      from(d in DuplicateFlag, where: d.page_id == ^page.id),
-      set: [decision: nil, updated_at: now()]
-    )
-  end
-
-  defp reopen_duplicate_flags(_scan, _page), do: :ok
 
   # Post skips an excluded page, so nothing on it was gated or written. Ask
   # what Post would have asked had the page been included, before putting it
@@ -1419,34 +1411,56 @@ defmodule Chathams.Ledger do
   A seven-character sid with `?` for unread positions is ranked by matching
   positions and keeps candidates with at least four. Anything else matches part
   of a name or sid. A staff member hides the Directory entry with the same sid.
+
+  When the Directory cannot be reached, `:directory_unavailable?` is true and
+  the local staff matches are still returned.
   """
-  @spec find_row_owners(String.t()) :: [owner()]
-  def find_row_owners(query) when is_binary(query) do
-    query |> String.trim() |> String.upcase() |> do_find_row_owners()
+  @spec search_row_owners(String.t()) :: %{
+          owners: [owner()],
+          directory_unavailable?: boolean()
+        }
+  def search_row_owners(query) when is_binary(query) do
+    query |> String.trim() |> String.upcase() |> do_search_row_owners()
   end
 
-  defp do_find_row_owners(""), do: []
+  @doc """
+  Returns only the candidates from `search_row_owners/1`.
+  """
+  @spec find_row_owners(String.t()) :: [owner()]
+  def find_row_owners(query) when is_binary(query), do: search_row_owners(query).owners
 
-  defp do_find_row_owners(query) do
+  defp do_search_row_owners("") do
+    %{owners: [], directory_unavailable?: false}
+  end
+
+  defp do_search_row_owners(query) do
     if String.length(query) == 7 and String.contains?(query, "?") do
       # ponytail: the Directory matches substrings only, so a misread sid is
       # searched by its prefix before the first "?". Upgrade path: a Directory
       # filter per known position.
       prefix = query |> String.split("?") |> hd()
+      directory_query = if String.length(prefix) >= 3, do: prefix
+      {pool, directory_unavailable?} = owner_pool(directory_query)
 
-      if(String.length(prefix) >= 3, do: prefix)
-      |> owner_pool()
-      |> Enum.map(&%{&1 | hits: position_hits(query, &1.sid)})
-      |> Enum.filter(&(&1.hits >= 4))
-      |> Enum.sort_by(&(-&1.hits))
-      |> Enum.take(5)
+      owners =
+        pool
+        |> Enum.map(&%{&1 | hits: position_hits(query, &1.sid)})
+        |> Enum.filter(&(&1.hits >= 4))
+        |> Enum.sort_by(&(-&1.hits))
+        |> Enum.take(5)
+
+      %{owners: owners, directory_unavailable?: directory_unavailable?}
     else
-      query
-      |> owner_pool()
-      |> Enum.filter(
-        &(String.contains?(&1.sid, query) or String.contains?(String.upcase(&1.name), query))
-      )
-      |> Enum.take(5)
+      {pool, directory_unavailable?} = owner_pool(query)
+
+      owners =
+        pool
+        |> Enum.filter(
+          &(String.contains?(&1.sid, query) or String.contains?(String.upcase(&1.name), query))
+        )
+        |> Enum.take(5)
+
+      %{owners: owners, directory_unavailable?: directory_unavailable?}
     end
   end
 
@@ -1465,10 +1479,11 @@ defmodule Chathams.Ledger do
 
     known = MapSet.new(staff, & &1.sid)
 
-    entries =
+    {entries, directory_unavailable?} =
       case directory_query && Directory.search(directory_query) do
-        {:ok, entries} -> entries
-        _no_entries -> []
+        {:ok, entries} -> {entries, false}
+        {:error, _reason} -> {[], true}
+        nil -> {[], false}
       end
 
     directory =
@@ -1483,7 +1498,7 @@ defmodule Chathams.Ledger do
         }
       end
 
-    staff ++ directory
+    {staff ++ directory, directory_unavailable?}
   end
 
   defp position_hits(query, sid) do
@@ -1803,7 +1818,8 @@ defmodule Chathams.Ledger do
 
   # An inclusion checks the page against every readable page, whichever one
   # came first, and flags the included page so the flag stays decidable while
-  # the page is excluded. A pair already flagged either way is not repeated.
+  # the page is excluded. A pair an admin judged different with Keep is not
+  # asked again; a pair decided Exclude is opened because both pages now count.
   defp detect_page_against_all(scan, page) do
     settings = Settings.get()
     candidates = duplicate_candidates(:all)
@@ -1812,28 +1828,52 @@ defmodule Chathams.Ledger do
     Enum.each(candidates, fn candidate ->
       other = candidate.page
 
-      if other.id != page.id and not duplicate_pair_exists?(page, other) do
+      if other.id != page.id do
         earlier = fingerprint(other.id, fingerprint_mode(candidate.scan_status))
-
-        flag_duplicate_if_matching(
-          page,
-          other,
-          earlier,
-          current,
-          settings.duplicate_min_filled_boxes,
-          settings.duplicate_match_share
-        )
+        ask_about_matching_pair(page, other, earlier, current, settings)
       end
     end)
   end
 
-  defp duplicate_pair_exists?(page, other) do
-    Repo.exists?(
+  defp ask_about_matching_pair(page, other, earlier, current, settings) do
+    case duplicate_match_share(
+           earlier,
+           current,
+           settings.duplicate_min_filled_boxes,
+           settings.duplicate_match_share
+         ) do
+      nil -> :ok
+      share -> ask_about_duplicate(page, other, share)
+    end
+  end
+
+  defp duplicate_flag_for_pair(page, other) do
+    Repo.one(
       from d in DuplicateFlag,
         where:
           (d.page_id == ^page.id and d.matching_page_id == ^other.id) or
-            (d.page_id == ^other.id and d.matching_page_id == ^page.id)
+            (d.page_id == ^other.id and d.matching_page_id == ^page.id),
+        order_by: d.id,
+        limit: 1
     )
+  end
+
+  defp ask_about_duplicate(page, other, share) do
+    case duplicate_flag_for_pair(page, other) do
+      nil -> insert_duplicate_flag(page, other, share)
+      %DuplicateFlag{decision: "keep"} -> :ok
+      %DuplicateFlag{decision: "exclude"} = flag -> reopen_duplicate_flag(flag)
+      %DuplicateFlag{} -> :ok
+    end
+  end
+
+  defp reopen_duplicate_flag(%DuplicateFlag{id: id}) do
+    Repo.update_all(
+      from(d in DuplicateFlag, where: d.id == ^id),
+      set: [decision: nil, updated_at: now()]
+    )
+
+    :ok
   end
 
   # An excluded page of a posted scan can hold open boxes, which count at their
@@ -1846,14 +1886,18 @@ defmodule Chathams.Ledger do
 
     if comparable?(scan, page, other) do
       earlier = fingerprint(other.id, fingerprint_mode(candidate.scan_status))
-      flag_duplicate_if_matching(page, other, earlier, current, minimum, required_share)
+
+      case duplicate_match_share(earlier, current, minimum, required_share) do
+        nil -> :ok
+        share -> insert_duplicate_flag(page, other, share)
+      end
     end
   end
 
-  defp flag_duplicate_if_matching(page, other, earlier, current, minimum, required_share) do
+  defp duplicate_match_share(earlier, current, minimum, required_share) do
     if earlier != [] and length(earlier) >= minimum do
       share = match_share(earlier, current)
-      if share >= required_share, do: insert_duplicate_flag(page, other, share)
+      if share >= required_share, do: share
     end
   end
 
