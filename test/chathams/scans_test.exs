@@ -4,6 +4,11 @@ defmodule Chathams.ScansTest do
 
   use Oban.Testing, repo: Chathams.Repo
 
+  setup do
+    start_supervised!(Chathams.Directory.InMemory)
+    :ok
+  end
+
   import Chathams.AccountsFixtures
   import Chathams.ScansFixtures
 
@@ -13,6 +18,7 @@ defmodule Chathams.ScansTest do
   alias Chathams.Scans
   alias Chathams.Scans.{Page, ReadWorker, Scan}
   alias Chathams.Storage
+  alias Ecto.Adapters.SQL.Sandbox
 
   describe "upload_scan/3" do
     test "stores the PDF, creates the scan in reading and enqueues the job" do
@@ -196,7 +202,7 @@ defmodule Chathams.ScansTest do
     assert page.number == 1
   end
 
-  defp unboxed_run(fun), do: Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fun)
+  defp unboxed_run(fun), do: Sandbox.unboxed_run(Repo, fun)
 
   defp cleanup_scan_and_staff(scan_id, staff_sid) do
     unboxed_run(fn ->

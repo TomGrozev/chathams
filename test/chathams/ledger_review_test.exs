@@ -8,6 +8,7 @@ defmodule Chathams.LedgerReviewTest do
 
   alias Chathams.Ledger
   alias Chathams.Ledger.{CashPaidBoxRead, Purchase}
+  alias Chathams.Repo
   alias Chathams.Scan.{BoxRead, PageRead, RowRead}
   alias Chathams.Scans
 
@@ -75,6 +76,12 @@ defmodule Chathams.LedgerReviewTest do
              Ledger.add_box_amount(scan, row, :price_box, 3, "4.30")
 
     assert {:error, %Ecto.Changeset{}} = Ledger.add_box_amount(scan, row, :price_box, 4, "x")
+    assert {:error, %Ecto.Changeset{}} = Ledger.add_box_amount(scan, row, :price_box, 4, "1.234")
+    assert {:error, %Ecto.Changeset{}} = Ledger.add_box_amount(scan, row, :price_box, 4, "NaN")
+
+    assert {:error, %Ecto.Changeset{}} =
+             Ledger.add_box_amount(scan, row, :price_box, 4, "100000000")
+
     assert Decimal.equal?(Ledger.will_post(scan).purchase_total, "5.30")
   end
 
@@ -101,6 +108,10 @@ defmodule Chathams.LedgerReviewTest do
         page(1, [row(1, staff.sid, [box(:price_box, 1, "1.20")])])
       ])
 
+    # Simulate a reading stored before ingest ran on the read path.
+    forget_ingest!(scan.id)
+    scan = Scans.get_scan_with_pages!(scan.id)
+
     assert Decimal.equal?(Ledger.will_post(scan).purchase_total, "0.00")
 
     assert :ok = Ledger.ensure_ingested(scan)
@@ -116,6 +127,19 @@ defmodule Chathams.LedgerReviewTest do
     :ok = Scans.record_reading(scan, reads)
     {:ok, scan} = Ledger.ingest_scan(Scans.get_scan_with_pages!(scan.id))
     scan
+  end
+
+  defp forget_ingest!(scan_id) do
+    rows =
+      "select r.id from scan_rows r join scan_pages p on p.id = r.page_id where p.scan_id = $1"
+
+    Repo.query!("delete from purchases where row_id in (#{rows})", [scan_id])
+    Repo.query!("delete from cash_paid_box_reads where row_id in (#{rows})", [scan_id])
+
+    Repo.query!(
+      "delete from scan_rows where page_id in (select id from scan_pages where scan_id = $1)",
+      [scan_id]
+    )
   end
 
   defp page(number, rows) do

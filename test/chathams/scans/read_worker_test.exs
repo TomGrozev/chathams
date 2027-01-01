@@ -12,6 +12,7 @@ defmodule Chathams.Scans.ReadWorkerTest do
   alias Chathams.Storage
 
   setup do
+    start_supervised!(Chathams.Directory.InMemory)
     original = Application.get_env(:chathams, :scan_reader_result)
     on_exit(fn -> restore_result(original) end)
     :ok

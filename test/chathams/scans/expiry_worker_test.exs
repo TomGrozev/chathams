@@ -17,6 +17,7 @@ defmodule Chathams.Scans.ExpiryWorkerTest do
   @today ~D[2026-11-04]
 
   setup do
+    start_supervised!(Chathams.Directory.InMemory)
     previous = Application.get_env(:chathams, Clock)
 
     Application.put_env(:chathams, Clock, today: @today)

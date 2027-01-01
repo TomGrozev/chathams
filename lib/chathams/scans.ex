@@ -15,6 +15,7 @@ defmodule Chathams.Scans do
 
   alias Blank.Audit.AuditLog
   alias Chathams.Clock
+  alias Chathams.Ledger
   alias Chathams.PostingRules
   alias Chathams.Repo
   alias Chathams.Scan.{BoxRead, CellRead, PageRead, RowRead}
@@ -324,26 +325,48 @@ defmodule Chathams.Scans do
     :ok
   end
 
-  # The admin may delete the scan while its job is reading. Check it still
-  # exists before inserting pages, and clean the written files when it is gone.
+  # The admin may delete the scan while its job is reading, and a late reading
+  # must not disturb a scan already in review or posted: lock the scan, store
+  # its reading only while it has none, and clean the written files otherwise.
   defp store_reading(scan, pages, keys) do
-    case Repo.get(Scan, scan.id) do
-      nil ->
+    result = Repo.transaction(fn -> store_reading_locked(scan.id, pages) end)
+
+    case result do
+      {:ok, %Scan{} = stored} ->
+        broadcast_change(stored)
+        :ok
+
+      {:ok, :skipped} ->
         Storage.delete_many(keys)
         :ok
 
-      _scan ->
-        case insert_pages(scan, pages) do
-          {:ok, scan} ->
-            broadcast_change(scan)
-            :ok
-
-          {:error, reason} ->
-            Storage.delete_many(keys)
-            record_failure(scan, "Could not store the reading: #{inspect(reason)}")
-            :ok
-        end
+      {:error, reason} ->
+        Storage.delete_many(keys)
+        record_failure(scan, "Could not store the reading: #{inspect(reason)}")
+        :ok
     end
+  end
+
+  defp store_reading_locked(scan_id, pages) do
+    case Repo.one(from s in Scan, where: s.id == ^scan_id, lock: "FOR UPDATE") do
+      nil -> :skipped
+      %Scan{} = locked -> store_pages_if_open(locked, pages)
+    end
+  end
+
+  defp store_pages_if_open(locked, pages) do
+    if Scan.unposted?(locked) and not pages_stored?(locked.id) do
+      case insert_pages(locked, pages) do
+        {:ok, %Scan{} = stored} -> stored
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    else
+      :skipped
+    end
+  end
+
+  defp pages_stored?(scan_id) do
+    Repo.exists?(from p in Page, where: p.scan_id == ^scan_id)
   end
 
   defp broadcast_change(%Scan{id: id}) do
@@ -458,14 +481,17 @@ defmodule Chathams.Scans do
     cells ++ boxes
   end
 
+  # The spec's order: page reads become rows, purchases and cash paid box reads,
+  # duplicate detection runs, and only then the scan is in review.
   defp insert_pages(scan, pages) do
-    Repo.transaction(fn ->
-      Enum.each(pages, &insert_page(scan, &1))
+    Enum.each(pages, &insert_page(scan, &1))
 
+    scan =
       scan
       |> Ecto.Changeset.change(status: "in_review", page_count: length(pages), read_error: nil)
       |> Repo.update!()
-    end)
+
+    Ledger.ingest_scan(scan)
   end
 
   defp insert_page(scan, %PageRead{} = page) do

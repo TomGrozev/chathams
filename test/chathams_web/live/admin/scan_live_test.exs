@@ -14,6 +14,7 @@ defmodule ChathamsWeb.Admin.ScanLiveTest do
   alias Chathams.Storage
 
   setup %{conn: conn} do
+    start_supervised!(Chathams.Directory.InMemory)
     previous = Application.get_env(:chathams, Clock)
 
     on_exit(fn ->

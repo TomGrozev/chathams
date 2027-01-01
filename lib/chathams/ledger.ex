@@ -66,6 +66,9 @@ defmodule Chathams.Ledger do
   # either has posted.
   @post_lock_key 0x43484154
 
+  # The largest amount numeric(10,2) can store to the cent.
+  @max_amount Decimal.new("99999999.99")
+
   @typedoc """
   A price box read or a cash paid box read, as the admin sees it in review.
   """
@@ -170,15 +173,38 @@ defmodule Chathams.Ledger do
   @spec ingest_scan(Scan.t()) :: {:ok, Scan.t()} | {:error, Ecto.Changeset.t()}
   def ingest_scan(%Scan{} = scan) do
     Repo.transaction(fn ->
-      scan = Repo.preload(scan, pages: from(p in Page, order_by: p.number))
-      threshold = Settings.get(:review_threshold)
+      case lock_scan(scan.id) do
+        nil ->
+          Repo.rollback(:not_found)
 
-      Enum.each(scan.pages, fn page ->
-        ingest_page!(page, threshold)
-      end)
-
-      finish_ingest(scan)
+        %Scan{} = locked ->
+          ingest_locked_unless_posted(locked)
+      end
     end)
+  end
+
+  defp ingest_locked_unless_posted(locked) do
+    if posted?(locked) or ingested?(locked.id), do: locked, else: ingest_locked_scan(locked)
+  end
+
+  defp ingest_locked_scan(scan) do
+    scan = Repo.preload(scan, pages: from(p in Page, order_by: p.number))
+    threshold = Settings.get(:review_threshold)
+
+    Enum.each(scan.pages, fn page ->
+      ingest_page!(page, threshold)
+    end)
+
+    finish_ingest(scan)
+  end
+
+  defp ingested?(scan_id) do
+    Repo.exists?(
+      from r in Row,
+        join: p in Page,
+        on: p.id == r.page_id,
+        where: p.scan_id == ^scan_id
+    )
   end
 
   defp ingest_page!(page, threshold) do
@@ -211,19 +237,14 @@ defmodule Chathams.Ledger do
         # no rows and ingest the same reading twice.
         scan = Repo.get!(Scan, scan.id, lock: "FOR UPDATE")
 
-        ingested? =
-          Repo.exists?(
-            from r in Row,
-              join: p in Page,
-              on: p.id == r.page_id,
-              where: p.scan_id == ^scan.id
-          )
-
-        case ingested? do
-          true ->
+        cond do
+          posted?(scan) ->
             :ok
 
-          false ->
+          ingested?(scan.id) ->
+            :ok
+
+          true ->
             # A caller's scan may carry an empty pages preload from before the
             # reading landed; ingest_scan/1 reloads the pages itself.
             ingest_locked(scan)
@@ -511,12 +532,16 @@ defmodule Chathams.Ledger do
           {:ok, DuplicateFlag.t()} | {:error, decision_error()}
   def decide_duplicate(%Scan{} = scan, %DuplicateFlag{} = duplicate_flag, decision, opts \\ [])
       when decision in [:keep, :exclude] do
-    scan_transaction(scan, fn scan ->
-      with {:ok, duplicate_flag, page} <- fetch_duplicate_flag(scan, duplicate_flag),
-           :ok <- editable(scan, page) do
-        apply_duplicate_decision(scan, page, decision, duplicate_flag, opts)
-      end
-    end)
+    scan_transaction(
+      scan,
+      fn scan ->
+        with {:ok, duplicate_flag, page} <- fetch_duplicate_flag(scan, duplicate_flag),
+             :ok <- editable(scan, page) do
+          apply_duplicate_decision(scan, page, decision, duplicate_flag, opts)
+        end
+      end,
+      serialize_post: true
+    )
   end
 
   defp apply_duplicate_decision(scan, page, :exclude, duplicate_flag, opts) do
@@ -531,16 +556,23 @@ defmodule Chathams.Ledger do
   # flags, so the decision goes after it.
   defp apply_duplicate_decision(%Scan{status: status} = scan, page, :keep, duplicate_flag, opts)
        when is_posted_status(status) do
-    with {:ok, flag} <- set_duplicate_decision(duplicate_flag, "keep"),
-         {:ok, _page} <- release_duplicate_page(scan, page, opts) do
-      {:ok, flag}
+    case set_duplicate_decision(duplicate_flag, "keep") do
+      {:ok, flag} -> release_kept_page(scan, page, opts, flag)
+      error -> error
     end
   end
 
   defp apply_duplicate_decision(scan, page, :keep, duplicate_flag, opts) do
-    with {:ok, _page} <- release_duplicate_page(scan, page, opts),
-         {:ok, flag} <- set_duplicate_decision(duplicate_flag, "keep") do
-      {:ok, flag}
+    case release_duplicate_page(scan, page, opts) do
+      {:ok, _page} -> set_duplicate_decision(duplicate_flag, "keep")
+      error -> error
+    end
+  end
+
+  defp release_kept_page(scan, page, opts, flag) do
+    case release_duplicate_page(scan, page, opts) do
+      {:ok, _page} -> {:ok, flag}
+      error -> error
     end
   end
 
@@ -616,44 +648,50 @@ defmodule Chathams.Ledger do
   def include_page(%Scan{} = scan, %Page{} = page, opts \\ []) do
     audit_context = Keyword.get(opts, :audit_context, AuditLog.system())
 
-    with {:ok, _page} <- detect_included_page(scan, page) do
-      scan_transaction(scan, fn scan ->
-        with {:ok, page} <- fetch_page(scan, page) do
-          include_page_tx(scan, page, audit_context)
-        end
-      end)
-    end
-  end
+    result =
+      scan_transaction(
+        scan,
+        fn scan ->
+          with {:ok, page} <- fetch_page(scan, page) do
+            include_page_tx(scan, page, audit_context)
+          end
+        end,
+        serialize_post: true
+      )
 
-  # Detection commits before the gate so a new undecided flag stays on the
-  # excluded page: a blocked inclusion rolls back only the inclusion.
-  defp detect_included_page(scan, page) do
-    scan_transaction(scan, fn scan ->
-      with {:ok, page} <- fetch_page(scan, page) do
-        if page.excluded_at, do: detect_page_against_all(scan, page)
-        {:ok, page}
-      end
-    end)
+    case result do
+      {:ok, {:blocked, blockers}} -> {:error, {:blocked, blockers}}
+      other -> other
+    end
   end
 
   defp include_page_tx(%Scan{}, %Page{excluded_at: nil} = page, _audit_context),
     do: {:ok, page}
 
+  # Detection and the gate share one transaction under the Post lock: a new
+  # undecided flag commits with a refused inclusion, and no Post can commit
+  # between the detection and the gate.
   defp include_page_tx(scan, page, audit_context) do
-    gate_page_inclusion!(scan, page)
+    detect_page_against_all(scan, page)
 
-    attrs = %{
-      excluded_at: nil,
-      excluded_by_id: nil,
-      exclusion_reason: nil,
-      exclusion_note: nil
-    }
+    case gate_page_inclusion(scan, page) do
+      {:blocked, blockers} ->
+        {:ok, {:blocked, blockers}}
 
-    with {:ok, page} <- Repo.update(Page.changeset(page, attrs)) do
-      reopen_duplicate_flags(scan, page)
-      restore_posted_page!(scan, page, audit_context)
-      Audit.log!(audit_context, "app.page_included", %{page_id: page.id})
-      {:ok, page}
+      :ok ->
+        attrs = %{
+          excluded_at: nil,
+          excluded_by_id: nil,
+          exclusion_reason: nil,
+          exclusion_note: nil
+        }
+
+        with {:ok, page} <- Repo.update(Page.changeset(page, attrs)) do
+          reopen_duplicate_flags(scan, page)
+          restore_posted_page!(scan, page, audit_context)
+          Audit.log!(audit_context, "app.page_included", %{page_id: page.id})
+          {:ok, page}
+        end
     end
   end
 
@@ -669,11 +707,11 @@ defmodule Chathams.Ledger do
   # Post skips an excluded page, so nothing on it was gated or written. Ask
   # what Post would have asked had the page been included, before putting it
   # back, because after Post none of it can be repaired.
-  defp gate_page_inclusion!(%Scan{} = scan, page) do
+  defp gate_page_inclusion(%Scan{} = scan, page) do
     if posted?(scan) do
       case page_post_blockers(scan, page) do
         [] -> :ok
-        blockers -> Repo.rollback({:blocked, blockers})
+        blockers -> {:blocked, blockers}
       end
     else
       :ok
@@ -704,6 +742,35 @@ defmodule Chathams.Ledger do
     )
   end
 
+  # A reading stored before rows existed still has to pass review: Post turns
+  # its reads into rows and flags first, so it can never post an unreviewed
+  defp post_in_review(locked, audit_context) do
+    locked = ingest_unreviewed!(locked)
+    run_duplicate_detection(locked, {:posted_since, locked.uploaded_at})
+
+    case post_blockers(locked) do
+      [] ->
+        do_post(locked, audit_context)
+
+      blockers ->
+        # Newly found duplicate flags stay committed with the refusal
+        # so the admin can decide them before trying Post again.
+        {:blocked, blockers}
+    end
+  end
+
+  # scan empty.
+  defp ingest_unreviewed!(%Scan{id: scan_id} = scan) do
+    if ingested?(scan_id) do
+      scan
+    else
+      case ingest_scan(scan) do
+        {:ok, ingested} -> ingested
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    end
+  end
+
   @doc """
   Posts `scan` in one transaction.
 
@@ -727,17 +794,7 @@ defmodule Chathams.Ledger do
 
         case lock_scan(scan.id) do
           %Scan{status: "in_review"} = locked ->
-            run_duplicate_detection(locked, {:posted_since, locked.uploaded_at})
-
-            case post_blockers(locked) do
-              [] ->
-                do_post(locked, audit_context)
-
-              blockers ->
-                # Newly found duplicate flags stay committed with the refusal
-                # so the admin can decide them before trying Post again.
-                {:blocked, blockers}
-            end
+            post_in_review(locked, audit_context)
 
           %Scan{} = locked ->
             Repo.rollback({:not_in_review, locked})
@@ -1417,26 +1474,25 @@ defmodule Chathams.Ledger do
 
   defp insert_boxes!(row, boxes) do
     Enum.reduce(boxes, false, fn box, filled? ->
-      case box["amount"] do
-        nil ->
-          filled?
-
-        _amount ->
-          insert_box!(row, box)
+      case ingest_box_amount(box) do
+        :empty -> filled?
+        {:ok, read_amount} -> insert_box!(row, box, read_amount, "open")
+        :unreadable -> insert_box!(row, box, nil, "unreadable")
       end
     end)
   end
 
-  defp insert_box!(row, box) do
+  defp insert_box!(row, box, read_amount, review_state) do
     schema = box_schema(box["kind"])
 
     attrs = %{
       row_id: row.id,
       number: box["number"],
-      read_amount: Decimal.new(box["amount"]),
+      read_amount: read_amount,
       characters: box["characters"] || [],
       score: box["score"],
-      cuts: box["cuts"] || []
+      cuts: box["cuts"] || [],
+      review_state: review_state
     }
 
     case Repo.insert(schema.changeset(struct(schema), attrs)) do
@@ -1444,6 +1500,38 @@ defmodule Chathams.Ledger do
       {:error, changeset} -> Repo.rollback(changeset)
     end
   end
+
+  # A box with no ink carries no record. A box whose characters the reader
+  # could not turn into a storable amount stays open as unreadable, so the
+  # admin can see it and decide it.
+  defp ingest_box_amount(box) do
+    case box["amount"] do
+      nil ->
+        if (box["characters"] || []) == [], do: :empty, else: :unreadable
+
+      amount ->
+        case read_amount(amount) do
+          {:ok, decimal} -> {:ok, decimal}
+          :error -> :unreadable
+        end
+    end
+  end
+
+  defp read_amount(%Decimal{} = amount) do
+    case valid_amount(amount) do
+      {:ok, amount} -> if Decimal.negative?(amount), do: :error, else: {:ok, amount}
+      {:error, _message} -> :error
+    end
+  end
+
+  defp read_amount(amount) when is_binary(amount) do
+    case Decimal.parse(String.trim(amount)) do
+      {decimal, ""} -> read_amount(decimal)
+      _ -> :error
+    end
+  end
+
+  defp read_amount(_amount), do: :error
 
   defp box_schema("cash_paid_box"), do: CashPaidBoxRead
   defp box_schema("price_box"), do: Purchase
@@ -1890,19 +1978,25 @@ defmodule Chathams.Ledger do
   defp editable(%Scan{}, %Page{excluded_at: nil}), do: {:error, :posted}
   defp editable(%Scan{}, %Page{}), do: :ok
 
-  defp scan_transaction(%Scan{} = scan, fun) do
+  defp scan_transaction(%Scan{} = scan, fun, opts \\ []) do
     Repo.transaction(fn ->
-      case lock_scan(scan.id) do
-        nil ->
-          Repo.rollback(:not_found)
-
-        locked ->
-          case fun.(locked) do
-            {:ok, value} -> value
-            {:error, reason} -> Repo.rollback(reason)
-          end
-      end
+      if Keyword.get(opts, :serialize_post, false), do: acquire_post_lock!()
+      apply_to_locked_scan(scan.id, fun)
     end)
+  end
+
+  defp apply_to_locked_scan(scan_id, fun) do
+    case lock_scan(scan_id) do
+      nil -> Repo.rollback(:not_found)
+      locked -> apply_locked_scan(locked, fun)
+    end
+  end
+
+  defp apply_locked_scan(locked, fun) do
+    case fun.(locked) do
+      {:ok, value} -> value
+      {:error, reason} -> Repo.rollback(reason)
+    end
   end
 
   defp lock_scan(id), do: Repo.one(from s in Scan, where: s.id == ^id, lock: "FOR UPDATE")
@@ -1964,12 +2058,35 @@ defmodule Chathams.Ledger do
   end
 
   defp validate_amount(%Decimal{} = amount) do
-    if Decimal.negative?(amount) do
-      {:error, invalid_amount("must not be negative")}
-    else
-      {:ok, amount}
+    case valid_amount(amount) do
+      {:ok, amount} ->
+        if Decimal.negative?(amount) do
+          {:error, invalid_amount("must not be negative")}
+        else
+          {:ok, amount}
+        end
+
+      {:error, message} ->
+        {:error, invalid_amount(message)}
     end
   end
+
+  # numeric(10,2) stores at most two decimal places up to 99,999,999.99, and
+  # Ecto's decimal cast refuses NaN and Infinity.
+  defp valid_amount(%Decimal{coef: coef} = amount) when is_integer(coef) do
+    cond do
+      Decimal.compare(Decimal.abs(amount), @max_amount) == :gt ->
+        {:error, "must be at most 99999999.99"}
+
+      Decimal.scale(amount) > 2 ->
+        {:error, "must have at most 2 decimal places"}
+
+      true ->
+        {:ok, amount}
+    end
+  end
+
+  defp valid_amount(_amount), do: {:error, "must be a number"}
 
   defp invalid_amount(message) do
     %Ecto.Changeset{data: %Purchase{}, params: %{}}
@@ -2080,18 +2197,29 @@ defmodule Chathams.Ledger do
     end
   end
 
-  defp parse_decimal(%Decimal{} = amount, _schema), do: {:ok, amount}
+  defp parse_decimal(value, schema) do
+    case decimal_value(value) do
+      {:ok, amount} ->
+        case valid_amount(amount) do
+          {:ok, amount} -> {:ok, amount}
+          {:error, message} -> {:error, invalid_for(schema, :amount, message)}
+        end
 
-  defp parse_decimal(amount, schema) when is_binary(amount) do
-    case Decimal.parse(String.trim(amount)) do
-      {decimal, ""} -> {:ok, decimal}
-      _ -> {:error, invalid_for(schema, :amount, "must be a number")}
+      :error ->
+        {:error, invalid_for(schema, :amount, "must be a number")}
     end
   end
 
-  defp parse_decimal(_amount, schema) do
-    {:error, invalid_for(schema, :amount, "must be a number")}
+  defp decimal_value(%Decimal{} = amount), do: {:ok, amount}
+
+  defp decimal_value(amount) when is_binary(amount) do
+    case Decimal.parse(String.trim(amount)) do
+      {decimal, ""} -> {:ok, decimal}
+      _ -> :error
+    end
   end
+
+  defp decimal_value(_amount), do: :error
 
   defp payment_method(value) do
     method = string_value(value)

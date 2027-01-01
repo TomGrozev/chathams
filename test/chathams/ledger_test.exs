@@ -15,6 +15,7 @@ defmodule Chathams.LedgerTest do
   alias Chathams.Scan.{BoxRead, CellRead, PageRead, RowRead}
   alias Chathams.Scans
   alias Chathams.Scans.{Page, Scan}
+  alias Ecto.Adapters.SQL.Sandbox
 
   setup do
     start_supervised!(Chathams.Directory.InMemory)
@@ -122,6 +123,44 @@ defmodule Chathams.LedgerTest do
       assert {:ok, scan} = Ledger.ingest_scan(scan_with(reads))
 
       assert [%Flag{kind: :handwritten_sid, read_value: "???????"}] = Ledger.list_flags(scan)
+    end
+
+    test "keeps a box whose read cannot be stored as unreadable so the admin can decide it" do
+      staff = staff_fixture()
+
+      reads = [
+        page(1, [
+          printed_row(1, staff.sid,
+            boxes: [
+              price_box(1, nil, characters: [%{char: "7", score: 0.4, x_px: 0}]),
+              cash_box(1, "100000000")
+            ]
+          )
+        ])
+      ]
+
+      assert {:ok, scan} = Ledger.ingest_scan(scan_with(reads))
+
+      assert [%{rows: [%{boxes: boxes}]}] = Ledger.list_review_pages(scan)
+      price = Enum.find(boxes, &match?(%Purchase{}, &1))
+      cash = Enum.find(boxes, &match?(%CashPaidBoxRead{}, &1))
+
+      assert price.review_state == "unreadable"
+      assert price.read_amount == nil
+      assert cash.review_state == "unreadable"
+      assert cash.read_amount == nil
+
+      assert [
+               %Flag{kind: :low_score_amount},
+               %Flag{kind: :low_score_amount}
+             ] = Ledger.list_flags(scan)
+
+      assert {:ok, _saved} = Ledger.save_box_amount(scan, price, "7.00")
+      assert {:ok, _empty} = Ledger.mark_box_empty(scan, cash)
+      assert Ledger.list_flags(scan) == []
+
+      assert {:ok, %Scan{status: "posted"}} = Ledger.post_scan(scan)
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("7.00"))
     end
   end
 
@@ -504,6 +543,13 @@ defmodule Chathams.LedgerTest do
       assert {:error, %Ecto.Changeset{}} = Ledger.save_box_amount(scan, box, "-1.00")
       assert {:error, %Ecto.Changeset{}} = Ledger.save_box_amount(scan, box, "")
 
+      for amount <- ["100000000", "1.234", "0.004", "NaN", "Infinity", "-Infinity"] do
+        assert {:error, %Ecto.Changeset{errors: errors}} =
+                 Ledger.save_box_amount(scan, box, amount)
+
+        assert Keyword.has_key?(errors, :amount)
+      end
+
       assert {:ok, %Purchase{review_state: "unreadable"}} =
                Ledger.mark_box_unreadable(scan, box)
 
@@ -637,6 +683,34 @@ defmodule Chathams.LedgerTest do
       assert [payment] = Ledger.payments_for_scan(posted)
       assert Decimal.equal?(payment.amount, Decimal.new("4.00"))
       assert payment.row_id
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("6.00"))
+    end
+
+    test "keeps a legacy cash payment with no box link when the page is included again" do
+      staff = staff_fixture()
+
+      reads = [
+        page(1, [
+          printed_row(1, staff.sid, boxes: [price_box(1, "10.00"), cash_box(1, "4.00")])
+        ])
+      ]
+
+      {:ok, scan} = scan_with(reads, %{collected_on: ~D[2026-11-01]}) |> Ledger.ingest_scan()
+      page = hd(Scans.get_scan_with_pages!(scan.id).pages)
+      {:ok, posted} = Ledger.post_scan(scan)
+
+      payment_ids = Enum.map(Ledger.payments_for_scan(posted), & &1.id)
+
+      Repo.update_all(
+        from(p in Payment, where: p.id in ^payment_ids),
+        set: [cash_paid_box_read_id: nil]
+      )
+
+      assert {:ok, _excluded} = Ledger.exclude_page(posted, page, :blank_page)
+      assert {:ok, _included} = Ledger.include_page(posted, Repo.get!(Page, page.id))
+
+      assert [payment] = Ledger.payments_for_scan(posted)
+      assert payment.cash_paid_box_read_id == nil
       assert Decimal.equal?(Ledger.balance(staff), Decimal.new("6.00"))
     end
 
@@ -1030,6 +1104,20 @@ defmodule Chathams.LedgerTest do
       assert Ledger.list_payments() == []
       assert Ledger.balances() == %{}
     end
+
+    test "refuses an amount out of range, too precise or not a number" do
+      staff = staff_fixture()
+
+      for amount <- ["100000000", "1e9", "1.234", "0.004", "NaN", "Infinity"] do
+        assert {:error, %Ecto.Changeset{errors: errors}} =
+                 Ledger.record_payment(%{staff_sid: staff.sid, amount: amount, method: "cash"})
+
+        assert Keyword.has_key?(errors, :amount)
+      end
+
+      assert Ledger.list_payments() == []
+      assert Ledger.balances() == %{}
+    end
   end
 
   describe "record_adjustment/2" do
@@ -1077,6 +1165,23 @@ defmodule Chathams.LedgerTest do
       assert errors_on(changeset).amount
       assert Ledger.balances() == %{}
     end
+
+    test "refuses an amount out of range, too precise or not a number" do
+      staff = staff_fixture()
+
+      for amount <- ["100000000", "1.234", "NaN", "Infinity", "-Infinity"] do
+        assert {:error, %Ecto.Changeset{errors: errors}} =
+                 Ledger.record_adjustment(%{
+                   staff_sid: staff.sid,
+                   amount: amount,
+                   reason: "Typo"
+                 })
+
+        assert Keyword.has_key?(errors, :amount)
+      end
+
+      assert Ledger.balances() == %{}
+    end
   end
 
   describe "record_cash_count/2" do
@@ -1104,6 +1209,17 @@ defmodule Chathams.LedgerTest do
                Ledger.record_cash_count(%{amount: "-1.00"})
 
       assert errors_on(changeset).amount
+      assert Ledger.list_cash_counts() == []
+    end
+
+    test "refuses an amount out of range, too precise or not a number" do
+      for amount <- ["100000000", "1.234", "NaN", "Infinity"] do
+        assert {:error, %Ecto.Changeset{errors: errors}} =
+                 Ledger.record_cash_count(%{amount: amount})
+
+        assert Keyword.has_key?(errors, :amount)
+      end
+
       assert Ledger.list_cash_counts() == []
     end
   end
@@ -1172,6 +1288,20 @@ defmodule Chathams.LedgerTest do
                Ledger.correct_purchase(posted, purchase, "-1.00", "Typo")
 
       assert errors_on(changeset).amount
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("10.00"))
+    end
+
+    test "refuses an amount out of range, too precise or not a number" do
+      staff = staff_fixture()
+      {posted, purchase} = posted_scan(staff, "10.00")
+
+      for amount <- ["100000000", "1.234", "NaN", "Infinity"] do
+        assert {:error, %Ecto.Changeset{errors: errors}} =
+                 Ledger.correct_purchase(posted, purchase, amount, "Typo")
+
+        assert Keyword.has_key?(errors, :amount)
+      end
+
       assert Decimal.equal?(Ledger.balance(staff), Decimal.new("10.00"))
     end
   end
@@ -1272,6 +1402,28 @@ defmodule Chathams.LedgerTest do
                Repo.get!(CashPaidBoxRead, cash_box.id).amount,
                Decimal.new("6.00")
              )
+    end
+
+    test "refuses an amount out of range, too precise or not a number" do
+      staff = staff_fixture()
+
+      reads = [
+        page(1, [
+          printed_row(1, staff.sid, boxes: [price_box(1, "10.00"), cash_box(1, "4.00")])
+        ])
+      ]
+
+      {:ok, posted} = scan_with(reads) |> Ledger.ingest_scan() |> elem(1) |> Ledger.post_scan()
+      payment = Repo.one(from p in Payment, where: p.staff_sid == ^staff.sid)
+
+      for amount <- ["100000000", "1.234", "NaN", "Infinity"] do
+        assert {:error, %Ecto.Changeset{errors: errors}} =
+                 Ledger.correct_payment(posted, payment, amount, "Typo")
+
+        assert Keyword.has_key?(errors, :amount)
+      end
+
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("6.00"))
     end
   end
 
@@ -1394,6 +1546,98 @@ defmodule Chathams.LedgerTest do
       assert payment_count([scan_id]) == 1
       assert Decimal.equal?(balance_for(staff_sid), Decimal.new("6.00"))
     end
+
+    test "blocks inclusion while another scan of the same sheet commits its Post" do
+      {scan_a_id, scan_b_id, page_a_id, staff_sid} =
+        unboxed_run(fn ->
+          staff = staff_fixture()
+
+          sheet_a = [
+            page(1, [
+              printed_row(1, staff.sid,
+                boxes: [price_box(1, "1.00"), price_box(2, "2.00"), price_box(3, "3.00")]
+              )
+            ])
+          ]
+
+          {:ok, scan_a} =
+            scan_with(sheet_a, %{original_file_name: "a.pdf"}) |> Ledger.ingest_scan()
+
+          [%{page: page_a}] = Ledger.list_review_pages(scan_a)
+          {:ok, page_a} = Ledger.exclude_page(scan_a, page_a, :blank_page)
+          {:ok, _posted_a} = Ledger.post_scan(scan_a)
+
+          sheet_b = [
+            page(1, [
+              printed_row(1, staff.sid,
+                boxes: [price_box(1, "1.00"), price_box(2, "2.00"), price_box(3, "1.00")]
+              )
+            ])
+          ]
+
+          {:ok, scan_b} =
+            scan_with(sheet_b, %{original_file_name: "b.pdf"}) |> Ledger.ingest_scan()
+
+          [%{rows: [%{boxes: [first, second, third]}]}] = Ledger.list_review_pages(scan_b)
+          {:ok, _} = Ledger.confirm_box(scan_b, first)
+          {:ok, _} = Ledger.confirm_box(scan_b, second)
+          {:ok, _} = Ledger.save_box_amount(scan_b, third, "3.00")
+
+          {scan_a.id, scan_b.id, page_a.id, staff.sid}
+        end)
+
+      on_exit(fn -> cleanup_scans_and_staff([scan_a_id, scan_b_id], [staff_sid]) end)
+
+      parent = self()
+
+      holder =
+        Task.async(fn ->
+          unboxed_run(fn ->
+            Repo.transaction(fn ->
+              Repo.query!("SELECT id FROM scans WHERE id = $1 FOR UPDATE", [scan_b_id])
+              send(parent, {:row_locked, self()})
+
+              receive do
+                :release -> :ok
+              end
+            end)
+          end)
+        end)
+
+      assert_receive {:row_locked, _pid}, 10_000
+
+      poster =
+        Task.async(fn ->
+          unboxed_run(fn -> Ledger.post_scan(Repo.get!(Scan, scan_b_id)) end)
+        end)
+
+      assert :ok = wait_for_post_lock(true)
+
+      include_task =
+        Task.async(fn ->
+          unboxed_run(fn ->
+            Ledger.include_page(Repo.get!(Scan, scan_a_id), Repo.get!(Page, page_a_id))
+          end)
+        end)
+
+      settled = await_inclusion_settled(include_task)
+
+      send(holder.pid, :release)
+      assert {:ok, _} = Task.await(holder, 10_000)
+      assert {:ok, %Scan{status: "posted"}} = Task.await(poster, 15_000)
+
+      include_result =
+        case settled do
+          {:done, result} -> result
+          :waiting -> Task.await(include_task, 15_000)
+          :timeout -> flunk("inclusion neither finished nor waited for the Post lock")
+        end
+
+      assert {:error, {:blocked, blockers}} = include_result
+      assert Enum.any?(blockers, &match?({:undecided_duplicate, _flag}, &1))
+      assert unboxed_run(fn -> Repo.get!(Page, page_a_id).excluded_at end)
+      assert Decimal.equal?(balance_for(staff_sid), Decimal.new("6.00"))
+    end
   end
 
   describe "included pages" do
@@ -1512,25 +1756,12 @@ defmodule Chathams.LedgerTest do
     end
   end
 
-  defp unboxed_run(fun), do: Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fun)
+  defp unboxed_run(fun), do: Sandbox.unboxed_run(Repo, fun)
 
   defp concurrently(funs) do
     parent = self()
 
-    tasks =
-      Enum.map(funs, fn fun ->
-        Task.async(fn ->
-          unboxed_run(fn ->
-            send(parent, {:ready, self()})
-
-            receive do
-              :go -> fun.()
-            after
-              10_000 -> raise "concurrent worker was not released"
-            end
-          end)
-        end)
-      end)
+    tasks = Enum.map(funs, fn fun -> spawn_worker(parent, fun) end)
 
     for %Task{pid: pid} <- tasks do
       receive do
@@ -1542,6 +1773,72 @@ defmodule Chathams.LedgerTest do
 
     for %Task{pid: pid} <- tasks, do: send(pid, :go)
     Enum.map(tasks, &Task.await(&1, 15_000))
+  end
+
+  # The advisory key Ledger takes for every Post and inclusion.
+  @post_lock_key 0x43484154
+
+  defp spawn_worker(parent, fun) do
+    Task.async(fn -> unboxed_run(fn -> run_released(parent, fun) end) end)
+  end
+
+  defp run_released(parent, fun) do
+    send(parent, {:ready, self()})
+
+    receive do
+      :go -> fun.()
+    after
+      10_000 -> raise "concurrent worker was not released"
+    end
+  end
+
+  defp wait_for_post_lock(granted?) do
+    Enum.reduce_while(1..200, :timeout, fn _attempt, _acc ->
+      if post_lock_count(granted?) > 0 do
+        {:halt, :ok}
+      else
+        Process.sleep(25)
+        {:cont, :timeout}
+      end
+    end)
+  end
+
+  defp await_inclusion_settled(task) do
+    Enum.reduce_while(1..200, :timeout, fn _attempt, _acc ->
+      if post_lock_count(false) > 0 do
+        {:halt, :waiting}
+      else
+        settled_inclusion_task(task)
+      end
+    end)
+  end
+
+  defp settled_inclusion_task(task) do
+    case Task.yield(task, 0) do
+      {:ok, result} ->
+        {:halt, {:done, result}}
+
+      {:exit, reason} ->
+        {:halt, {:done, {:task_exit, reason}}}
+
+      nil ->
+        Process.sleep(25)
+        {:cont, :timeout}
+    end
+  end
+
+  defp post_lock_count(granted?) do
+    %{rows: [[count]]} =
+      Repo.query!(
+        """
+        select count(*) from pg_locks
+        where locktype = 'advisory' and granted = $1 and classid = 0::oid and objid = $2::oid
+          and database = (select oid from pg_database where datname = current_database())
+        """,
+        [granted?, @post_lock_key]
+      )
+
+    count
   end
 
   defp payment_count(scan_ids) do
@@ -1690,7 +1987,13 @@ defmodule Chathams.LedgerTest do
 
   defp box(kind, number, amount, opts) do
     score = Keyword.get(opts, :score, 0.99)
-    characters = Keyword.get(opts, :characters, [%{char: "1", score: score, x_px: 0}])
+
+    characters =
+      Keyword.get(
+        opts,
+        :characters,
+        if(amount, do: [%{char: "1", score: score, x_px: 0}], else: [])
+      )
 
     %BoxRead{
       kind: kind,
