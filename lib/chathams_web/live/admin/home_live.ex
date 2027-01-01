@@ -28,7 +28,14 @@ defmodule ChathamsWeb.Admin.HomeLive do
   def render(assigns) do
     ~H"""
     <div class="space-y-6">
-      <.header>Chathams</.header>
+      <.header>
+        Chathams
+        <:actions>
+          <.button id="home-print-sheets" navigate={Path.join(@path_prefix, "/sheets/print")}>
+            <.icon name="hero-printer" class="h-5 w-5 mr-2" /> Print ledger sheets
+          </.button>
+        </:actions>
+      </.header>
 
       <div class="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <.home_card
