@@ -106,6 +106,10 @@ defmodule Chathams.Release do
   defp load_app do
     # Many platforms require SSL when connecting to the database
     Application.ensure_all_started(:ssl)
+    # Release tasks start from the start_clean boot script, so Blank's
+    # application (and the PubSub blank's audit log broadcasts on) is not
+    # running yet.
+    {:ok, _} = Application.ensure_all_started(:blank)
     Application.ensure_loaded(@app)
   end
 
