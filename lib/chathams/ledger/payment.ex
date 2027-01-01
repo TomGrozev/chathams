@@ -3,8 +3,9 @@ defmodule Chathams.Ledger.Payment do
   Money a staff member paid, which reduces their balance.
 
   `method` is `"cash"` or `"bank_transfer"`. A cash payment created at Post
-  carries `row_id` for the cash paid box it came from. A payment created by
-  confirming a payment claim carries `payment_claim_id`, the claim it settles.
+  carries `row_id` and `cash_paid_box_read_id` for the cash paid box it came
+  from. A payment created by confirming a payment claim carries
+  `payment_claim_id`, the claim it settles.
 
   Payments count in a balance by `received_on`. A payment on a page excluded
   before Post is never created; an exclusion after Post removes it from every
@@ -15,7 +16,7 @@ defmodule Chathams.Ledger.Payment do
   import Ecto.Changeset
 
   alias Chathams.Accounts.Staff
-  alias Chathams.Ledger.Row
+  alias Chathams.Ledger.{CashPaidBoxRead, Row}
 
   @derive {
     Blank.Schema,
@@ -41,6 +42,7 @@ defmodule Chathams.Ledger.Payment do
           received_on: Date.t() | nil,
           recorded_by_id: integer() | nil,
           row_id: integer() | nil,
+          cash_paid_box_read_id: integer() | nil,
           payment_claim_id: integer() | nil,
           inserted_at: DateTime.t() | nil,
           updated_at: DateTime.t() | nil
@@ -53,6 +55,7 @@ defmodule Chathams.Ledger.Payment do
     field :received_on, :date
     belongs_to :recorded_by, Blank.Accounts.User
     belongs_to :row, Row
+    belongs_to :cash_paid_box_read, CashPaidBoxRead
     field :payment_claim_id, :id
 
     timestamps(type: :utc_datetime)
@@ -69,6 +72,7 @@ defmodule Chathams.Ledger.Payment do
       :received_on,
       :recorded_by_id,
       :row_id,
+      :cash_paid_box_read_id,
       :payment_claim_id
     ])
     |> validate_required([:staff_sid, :amount, :method, :received_on])
@@ -76,5 +80,7 @@ defmodule Chathams.Ledger.Payment do
     |> validate_number(:amount, greater_than_or_equal_to: 0)
     |> foreign_key_constraint(:staff_sid)
     |> foreign_key_constraint(:row_id)
+    |> foreign_key_constraint(:cash_paid_box_read_id)
+    |> unique_constraint(:cash_paid_box_read_id)
   end
 end

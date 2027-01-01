@@ -61,6 +61,11 @@ defmodule Chathams.Ledger do
   @open_review_states ~w(open unreadable)
   @posting_review_states PostingRules.posting_review_states()
 
+  # One transaction-scoped advisory lock shared by every Post, so two scans
+  # holding the same sheet cannot both pass the duplicate recheck before
+  # either has posted.
+  @post_lock_key 0x43484154
+
   @typedoc """
   A price box read or a cash paid box read, as the admin sees it in review.
   """
@@ -347,10 +352,12 @@ defmodule Chathams.Ledger do
   """
   @spec confirm_box(Scan.t(), box()) :: {:ok, box()} | {:error, decision_error()}
   def confirm_box(%Scan{} = scan, box) do
-    with :ok <- editable(scan),
-         {:ok, box} <- fetch_box(scan, box) do
-      update_box(box, %{review_state: "confirmed", amount: box.read_amount})
-    end
+    scan_transaction(scan, fn scan ->
+      with {:ok, box, page} <- fetch_box(scan, box),
+           :ok <- editable(scan, page) do
+        update_box(box, %{review_state: "confirmed", amount: box.read_amount})
+      end
+    end)
   end
 
   @doc """
@@ -362,11 +369,13 @@ defmodule Chathams.Ledger do
   @spec save_box_amount(Scan.t(), box(), amount()) ::
           {:ok, box()} | {:error, decision_error()}
   def save_box_amount(%Scan{} = scan, box, amount) do
-    with :ok <- editable(scan),
-         {:ok, box} <- fetch_box(scan, box),
-         {:ok, amount} <- parse_amount(amount) do
-      update_box(box, %{review_state: "saved", amount: amount})
-    end
+    scan_transaction(scan, fn scan ->
+      with {:ok, box, page} <- fetch_box(scan, box),
+           :ok <- editable(scan, page),
+           {:ok, amount} <- parse_amount(amount) do
+        update_box(box, %{review_state: "saved", amount: amount})
+      end
+    end)
   end
 
   @doc """
@@ -375,10 +384,12 @@ defmodule Chathams.Ledger do
   """
   @spec mark_box_empty(Scan.t(), box()) :: {:ok, box()} | {:error, decision_error()}
   def mark_box_empty(%Scan{} = scan, box) do
-    with :ok <- editable(scan),
-         {:ok, box} <- fetch_box(scan, box) do
-      update_box(box, %{review_state: "empty", amount: nil})
-    end
+    scan_transaction(scan, fn scan ->
+      with {:ok, box, page} <- fetch_box(scan, box),
+           :ok <- editable(scan, page) do
+        update_box(box, %{review_state: "empty", amount: nil})
+      end
+    end)
   end
 
   @doc """
@@ -389,10 +400,12 @@ defmodule Chathams.Ledger do
   """
   @spec mark_box_unreadable(Scan.t(), box()) :: {:ok, box()} | {:error, decision_error()}
   def mark_box_unreadable(%Scan{} = scan, box) do
-    with :ok <- editable(scan),
-         {:ok, box} <- fetch_box(scan, box) do
-      update_box(box, %{review_state: "unreadable", amount: nil})
-    end
+    scan_transaction(scan, fn scan ->
+      with {:ok, box, page} <- fetch_box(scan, box),
+           :ok <- editable(scan, page) do
+        update_box(box, %{review_state: "unreadable", amount: nil})
+      end
+    end)
   end
 
   @doc """
@@ -404,14 +417,16 @@ defmodule Chathams.Ledger do
   @spec match_row(Scan.t(), Row.t(), Staff.t() | String.t()) ::
           {:ok, Row.t()} | {:error, decision_error()}
   def match_row(%Scan{} = scan, %Row{} = row, staff_or_sid) do
-    with :ok <- editable(scan),
-         {:ok, row} <- fetch_row(scan, row) do
-      if row_posts_boxes?(row) do
-        match_row_staff(row, staff_or_sid)
-      else
-        {:ok, row}
+    scan_transaction(scan, fn scan ->
+      with {:ok, row, page} <- fetch_row(scan, row),
+           :ok <- editable(scan, page) do
+        if row_posts_boxes?(row) do
+          match_row_staff(row, staff_or_sid)
+        else
+          {:ok, row}
+        end
       end
-    end
+    end)
   end
 
   defp match_row_staff(row, staff_or_sid) do
@@ -433,14 +448,16 @@ defmodule Chathams.Ledger do
   @spec import_row_from_directory(Scan.t(), Row.t(), Entry.t()) ::
           {:ok, Row.t()} | {:error, decision_error()}
   def import_row_from_directory(%Scan{} = scan, %Row{} = row, %Entry{} = entry) do
-    with :ok <- editable(scan),
-         {:ok, row} <- fetch_row(scan, row) do
-      if row_posts_boxes?(row) do
-        import_row_staff(row, entry)
-      else
-        {:ok, row}
+    scan_transaction(scan, fn scan ->
+      with {:ok, row, page} <- fetch_row(scan, row),
+           :ok <- editable(scan, page) do
+        if row_posts_boxes?(row) do
+          import_row_staff(row, entry)
+        else
+          {:ok, row}
+        end
       end
-    end
+    end)
   end
 
   defp import_row_staff(row, entry) do
@@ -463,14 +480,16 @@ defmodule Chathams.Ledger do
   @spec create_staff_for_row(Scan.t(), Row.t(), map()) ::
           {:ok, Row.t()} | {:error, decision_error()}
   def create_staff_for_row(%Scan{} = scan, %Row{} = row, attrs) do
-    with :ok <- editable(scan),
-         {:ok, row} <- fetch_row(scan, row) do
-      if row_posts_boxes?(row) do
-        create_row_staff(row, attrs)
-      else
-        {:ok, row}
+    scan_transaction(scan, fn scan ->
+      with {:ok, row, page} <- fetch_row(scan, row),
+           :ok <- editable(scan, page) do
+        if row_posts_boxes?(row) do
+          create_row_staff(row, attrs)
+        else
+          {:ok, row}
+        end
       end
-    end
+    end)
   end
 
   defp create_row_staff(row, attrs) do
@@ -492,19 +511,12 @@ defmodule Chathams.Ledger do
           {:ok, DuplicateFlag.t()} | {:error, decision_error()}
   def decide_duplicate(%Scan{} = scan, %DuplicateFlag{} = duplicate_flag, decision, opts \\ [])
       when decision in [:keep, :exclude] do
-    with :ok <- editable(scan),
-         {:ok, duplicate_flag, page} <- fetch_duplicate_flag(scan, duplicate_flag) do
-      Repo.transaction(fn ->
-        decide_duplicate_tx(scan, page, decision, duplicate_flag, opts)
-      end)
-    end
-  end
-
-  defp decide_duplicate_tx(scan, page, decision, duplicate_flag, opts) do
-    case apply_duplicate_decision(scan, page, decision, duplicate_flag, opts) do
-      {:ok, flag} -> flag
-      {:error, reason} -> Repo.rollback(reason)
-    end
+    scan_transaction(scan, fn scan ->
+      with {:ok, duplicate_flag, page} <- fetch_duplicate_flag(scan, duplicate_flag),
+           :ok <- editable(scan, page) do
+        apply_duplicate_decision(scan, page, decision, duplicate_flag, opts)
+      end
+    end)
   end
 
   defp apply_duplicate_decision(scan, page, :exclude, duplicate_flag, opts) do
@@ -514,10 +526,21 @@ defmodule Chathams.Ledger do
     end
   end
 
+  # On a posted scan the include gate reads the flag, so Keep must be visible
+  # before the page is released. On an unposted scan include reopens the page's
+  # flags, so the decision goes after it.
+  defp apply_duplicate_decision(%Scan{status: status} = scan, page, :keep, duplicate_flag, opts)
+       when is_posted_status(status) do
+    with {:ok, flag} <- set_duplicate_decision(duplicate_flag, "keep"),
+         {:ok, _page} <- release_duplicate_page(scan, page, opts) do
+      {:ok, flag}
+    end
+  end
+
   defp apply_duplicate_decision(scan, page, :keep, duplicate_flag, opts) do
-    case release_duplicate_page(scan, page, opts) do
-      {:ok, _page} -> set_duplicate_decision(duplicate_flag, "keep")
-      {:error, _} = error -> error
+    with {:ok, _page} <- release_duplicate_page(scan, page, opts),
+         {:ok, flag} <- set_duplicate_decision(duplicate_flag, "keep") do
+      {:ok, flag}
     end
   end
 
@@ -536,10 +559,12 @@ defmodule Chathams.Ledger do
       when is_exclusion_reason(reason) do
     audit_context = Keyword.get(opts, :audit_context, AuditLog.system())
 
-    with {:ok, page} <- fetch_page(scan, page),
-         {:ok, note} <- exclusion_note(reason, Keyword.get(opts, :note)) do
-      Repo.transaction(fn -> exclude_page_tx(page, reason, note, audit_context) end)
-    end
+    scan_transaction(scan, fn scan ->
+      with {:ok, page} <- fetch_page(scan, page),
+           {:ok, note} <- exclusion_note(reason, Keyword.get(opts, :note)) do
+        exclude_page_tx(page, reason, note, audit_context)
+      end
+    end)
   end
 
   defp exclude_page_tx(page, reason, note, audit_context) do
@@ -557,25 +582,32 @@ defmodule Chathams.Ledger do
           reason: to_string(reason)
         })
 
-        page
+        {:ok, page}
 
       {:error, changeset} ->
-        Repo.rollback(changeset)
+        {:error, changeset}
     end
   end
 
   @doc """
   Includes an excluded page again.
 
-  The page counts in every report again and its duplicate flags reopen without
-  a decision.
+  The page counts in every report again. On a scan still in review its
+  duplicate flags reopen without a decision; on a posted scan the decisions
+  stay, so a page can be excluded and included again.
+
+  Including runs duplicate detection for the page against every readable page
+  before the gates, before and after Post. A new duplicate flag therefore
+  blocks a posted scan's inclusion with `{:error, {:blocked, blockers}}` until
+  an admin decides it; the flag stays on the excluded page. The inclusion is
+  also refused when the page cannot pass the Post gates (an open flag, a row
+  with filled boxes and no staff member, or an undecided duplicate), naming
+  what to fix first; the page then stays excluded. Including an already
+  included page does nothing and returns it.
 
   Including a page of a posted scan also puts back what Post did not write for
   it: unreviewed boxes are confirmed at their read amount, and the cash
-  payments the page owes are written, as Post would have. The inclusion is
-  refused with `{:error, {:blocked, blockers}}` when the page cannot pass the
-  Post gates (an open flag, a row with filled boxes and no staff member, or an
-  undecided duplicate), naming what to fix first; the page then stays excluded.
+  payments the page owes are written, as Post would have.
 
   Options are `:audit_context`.
   """
@@ -584,15 +616,30 @@ defmodule Chathams.Ledger do
   def include_page(%Scan{} = scan, %Page{} = page, opts \\ []) do
     audit_context = Keyword.get(opts, :audit_context, AuditLog.system())
 
-    case fetch_page(scan, page) do
-      {:ok, page} -> Repo.transaction(fn -> include_page_tx(scan, page, audit_context) end)
-      {:error, _} = error -> error
+    with {:ok, _page} <- detect_included_page(scan, page) do
+      scan_transaction(scan, fn scan ->
+        with {:ok, page} <- fetch_page(scan, page) do
+          include_page_tx(scan, page, audit_context)
+        end
+      end)
     end
   end
 
-  defp include_page_tx(scan, page, audit_context) do
-    scan = Repo.get!(Scan, scan.id)
+  # Detection commits before the gate so a new undecided flag stays on the
+  # excluded page: a blocked inclusion rolls back only the inclusion.
+  defp detect_included_page(scan, page) do
+    scan_transaction(scan, fn scan ->
+      with {:ok, page} <- fetch_page(scan, page) do
+        if page.excluded_at, do: detect_page_against_all(scan, page)
+        {:ok, page}
+      end
+    end)
+  end
 
+  defp include_page_tx(%Scan{}, %Page{excluded_at: nil} = page, _audit_context),
+    do: {:ok, page}
+
+  defp include_page_tx(scan, page, audit_context) do
     gate_page_inclusion!(scan, page)
 
     attrs = %{
@@ -602,21 +649,22 @@ defmodule Chathams.Ledger do
       exclusion_note: nil
     }
 
-    case Repo.update(Page.changeset(page, attrs)) do
-      {:ok, page} ->
-        Repo.update_all(
-          from(d in DuplicateFlag, where: d.page_id == ^page.id),
-          set: [decision: nil, updated_at: now()]
-        )
-
-        restore_posted_page!(scan, page, audit_context)
-        Audit.log!(audit_context, "app.page_included", %{page_id: page.id})
-        page
-
-      {:error, changeset} ->
-        Repo.rollback(changeset)
+    with {:ok, page} <- Repo.update(Page.changeset(page, attrs)) do
+      reopen_duplicate_flags(scan, page)
+      restore_posted_page!(scan, page, audit_context)
+      Audit.log!(audit_context, "app.page_included", %{page_id: page.id})
+      {:ok, page}
     end
   end
+
+  defp reopen_duplicate_flags(%Scan{status: status}, page) when status not in @posted_statuses do
+    Repo.update_all(
+      from(d in DuplicateFlag, where: d.page_id == ^page.id),
+      set: [decision: nil, updated_at: now()]
+    )
+  end
+
+  defp reopen_duplicate_flags(_scan, _page), do: :ok
 
   # Post skips an excluded page, so nothing on it was gated or written. Ask
   # what Post would have asked had the page been included, before putting it
@@ -673,21 +721,35 @@ defmodule Chathams.Ledger do
   def post_scan(%Scan{} = scan, opts \\ []) do
     audit_context = Keyword.get(opts, :audit_context, AuditLog.system())
 
-    case Repo.get(Scan, scan.id) do
-      %Scan{status: "in_review"} = scan ->
-        :ok = detect_duplicates(scan, {:posted_since, scan.uploaded_at})
-        scan = Repo.get!(Scan, scan.id)
+    result =
+      Repo.transaction(fn ->
+        acquire_post_lock!()
 
-        case post_blockers(scan) do
-          [] -> do_post(scan, audit_context)
-          blockers -> {:error, {:blocked, blockers}}
+        case lock_scan(scan.id) do
+          %Scan{status: "in_review"} = locked ->
+            run_duplicate_detection(locked, {:posted_since, locked.uploaded_at})
+
+            case post_blockers(locked) do
+              [] ->
+                do_post(locked, audit_context)
+
+              blockers ->
+                # Newly found duplicate flags stay committed with the refusal
+                # so the admin can decide them before trying Post again.
+                {:blocked, blockers}
+            end
+
+          %Scan{} = locked ->
+            Repo.rollback({:not_in_review, locked})
+
+          nil ->
+            Repo.rollback({:not_in_review, scan})
         end
+      end)
 
-      %Scan{} = scan ->
-        {:error, {:not_in_review, scan}}
-
-      nil ->
-        {:error, {:not_in_review, scan}}
+    case result do
+      {:ok, {:blocked, blockers}} -> {:error, {:blocked, blockers}}
+      other -> other
     end
   end
 
@@ -934,12 +996,12 @@ defmodule Chathams.Ledger do
   def correct_purchase(%Scan{} = scan, %Purchase{} = purchase, amount, reason, opts \\ []) do
     audit_context = Keyword.get(opts, :audit_context, AuditLog.system())
 
-    with :ok <- posted(scan),
-         {:ok, purchase} <- fetch_box(scan, purchase),
-         {:ok, purchase} <- with_posted_amount(purchase),
-         {:ok, amount} <- parse_amount(amount),
-         {:ok, reason} <- present_reason(reason) do
-      Repo.transaction(fn ->
+    scan_transaction(scan, fn scan ->
+      with :ok <- posted(scan),
+           {:ok, purchase, _page} <- fetch_box(scan, purchase),
+           {:ok, purchase} <- with_posted_amount(purchase),
+           {:ok, amount} <- parse_amount(amount),
+           {:ok, reason} <- present_reason(reason) do
         corrected =
           purchase
           |> Purchase.changeset(%{amount: amount, review_state: "saved"})
@@ -953,9 +1015,9 @@ defmodule Chathams.Ledger do
           reason: reason
         })
 
-        corrected
-      end)
-    end
+        {:ok, corrected}
+      end
+    end)
   end
 
   @doc """
@@ -973,15 +1035,17 @@ defmodule Chathams.Ledger do
   def correct_payment(%Scan{} = scan, %Payment{} = payment, amount, reason, opts \\ []) do
     audit_context = Keyword.get(opts, :audit_context, AuditLog.system())
 
-    with :ok <- posted(scan),
-         {:ok, payment} <- fetch_scan_payment(scan, payment),
-         {:ok, amount} <- non_negative_payment_amount(amount),
-         {:ok, reason} <- present_reason(reason) do
-      Repo.transaction(fn ->
+    scan_transaction(scan, fn scan ->
+      with :ok <- posted(scan),
+           {:ok, payment, _page} <- fetch_scan_payment(scan, payment),
+           {:ok, amount} <- non_negative_payment_amount(amount),
+           {:ok, reason} <- present_reason(reason) do
         corrected =
           payment
           |> Payment.changeset(%{amount: amount})
           |> Repo.update!()
+
+        update_cash_paid_box!(payment, corrected.amount)
 
         Audit.log!(audit_context, "app.payment_corrected", %{
           payment_id: corrected.id,
@@ -992,9 +1056,9 @@ defmodule Chathams.Ledger do
           reason: reason
         })
 
-        corrected
-      end)
-    end
+        {:ok, corrected}
+      end
+    end)
   end
 
   @doc """
@@ -1222,19 +1286,21 @@ defmodule Chathams.Ledger do
       when kind in [:price_box, :cash_paid_box] do
     schema = box_schema(to_string(kind))
 
-    with :ok <- editable(scan),
-         {:ok, row} <- fetch_row(scan, row),
-         {:ok, amount} <- parse_amount(amount) do
-      schema
-      |> struct()
-      |> schema.changeset(%{
-        row_id: row.id,
-        number: number,
-        review_state: "saved",
-        amount: amount
-      })
-      |> Repo.insert()
-    end
+    scan_transaction(scan, fn scan ->
+      with {:ok, row, page} <- fetch_row(scan, row),
+           :ok <- editable(scan, page),
+           {:ok, amount} <- parse_amount(amount) do
+        schema
+        |> struct()
+        |> schema.changeset(%{
+          row_id: row.id,
+          number: number,
+          review_state: "saved",
+          amount: amount
+        })
+        |> Repo.insert()
+      end
+    end)
   end
 
   @doc """
@@ -1594,6 +1660,46 @@ defmodule Chathams.Ledger do
     end)
   end
 
+  # An inclusion checks the page against every readable page, whichever one
+  # came first, and flags the included page so the flag stays decidable while
+  # the page is excluded. A pair already flagged either way is not repeated.
+  defp detect_page_against_all(scan, page) do
+    settings = Settings.get()
+    candidates = duplicate_candidates(:all)
+    current = fingerprint(page.id, include_fingerprint_mode(scan))
+
+    Enum.each(candidates, fn candidate ->
+      other = candidate.page
+
+      if other.id != page.id and not duplicate_pair_exists?(page, other) do
+        earlier = fingerprint(other.id, fingerprint_mode(candidate.scan_status))
+
+        flag_duplicate_if_matching(
+          page,
+          other,
+          earlier,
+          current,
+          settings.duplicate_min_filled_boxes,
+          settings.duplicate_match_share
+        )
+      end
+    end)
+  end
+
+  defp duplicate_pair_exists?(page, other) do
+    Repo.exists?(
+      from d in DuplicateFlag,
+        where:
+          (d.page_id == ^page.id and d.matching_page_id == ^other.id) or
+            (d.page_id == ^other.id and d.matching_page_id == ^page.id)
+    )
+  end
+
+  defp include_fingerprint_mode(%Scan{status: status}) when status in @posted_statuses,
+    do: :posting
+
+  defp include_fingerprint_mode(_scan), do: :read
+
   defp detect_candidate_duplicate(scan, page, candidate, current, minimum, required_share) do
     other = candidate.page
 
@@ -1739,6 +1845,12 @@ defmodule Chathams.Ledger do
     if box.review_state in @posting_review_states, do: decimal_key(box.amount)
   end
 
+  defp amount_key(%{review_state: state} = box, :posting) when state in @posting_review_states,
+    do: decimal_key(box.amount)
+
+  defp amount_key(%{review_state: "open"} = box, :posting), do: decimal_key(box.read_amount)
+  defp amount_key(_box, :posting), do: nil
+
   defp decimal_key(nil), do: nil
   defp decimal_key(%Decimal{} = amount), do: Decimal.to_string(amount, :normal)
 
@@ -1772,12 +1884,31 @@ defmodule Chathams.Ledger do
 
   ## Decisions
 
-  defp editable(%Scan{id: id}) do
-    case Repo.get(Scan, id) do
-      %Scan{status: status} when status in @posted_statuses -> {:error, :posted}
-      %Scan{} -> :ok
-      nil -> {:error, :not_found}
-    end
+  # A posted scan is read-only on its included pages. An excluded page stays
+  # editable so the admin can settle the work that blocks including it again.
+  defp editable(%Scan{status: status}, _page) when status not in @posted_statuses, do: :ok
+  defp editable(%Scan{}, %Page{excluded_at: nil}), do: {:error, :posted}
+  defp editable(%Scan{}, %Page{}), do: :ok
+
+  defp scan_transaction(%Scan{} = scan, fun) do
+    Repo.transaction(fn ->
+      case lock_scan(scan.id) do
+        nil ->
+          Repo.rollback(:not_found)
+
+        locked ->
+          case fun.(locked) do
+            {:ok, value} -> value
+            {:error, reason} -> Repo.rollback(reason)
+          end
+      end
+    end)
+  end
+
+  defp lock_scan(id), do: Repo.one(from s in Scan, where: s.id == ^id, lock: "FOR UPDATE")
+
+  defp acquire_post_lock! do
+    Repo.query!("SELECT pg_advisory_xact_lock($1)", [@post_lock_key])
   end
 
   defp fetch_box(%Scan{id: scan_id}, %Purchase{id: id}) do
@@ -1799,11 +1930,12 @@ defmodule Chathams.Ledger do
         on: r.id == b.row_id,
         join: p in Page,
         on: p.id == r.page_id,
-        where: p.scan_id == ^scan_id and b.id == ^id
+        where: p.scan_id == ^scan_id and b.id == ^id,
+        select: {b, p}
 
     case Repo.one(query) do
       nil -> {:error, :not_found}
-      box -> {:ok, box}
+      {box, page} -> {:ok, box, page}
     end
   end
 
@@ -1811,6 +1943,15 @@ defmodule Chathams.Ledger do
 
   defp update_box(%CashPaidBoxRead{} = box, attrs) do
     Repo.update(CashPaidBoxRead.changeset(box, attrs))
+  end
+
+  defp update_cash_paid_box!(%Payment{cash_paid_box_read_id: nil}, _amount), do: :ok
+
+  defp update_cash_paid_box!(%Payment{cash_paid_box_read_id: box_id}, amount) do
+    Repo.update_all(
+      from(b in CashPaidBoxRead, where: b.id == ^box_id),
+      set: [amount: amount, updated_at: now()]
+    )
   end
 
   defp parse_amount(%Decimal{} = amount), do: validate_amount(amount)
@@ -1840,11 +1981,12 @@ defmodule Chathams.Ledger do
       from r in Row,
         join: p in Page,
         on: p.id == r.page_id,
-        where: p.scan_id == ^scan_id and r.id == ^id
+        where: p.scan_id == ^scan_id and r.id == ^id,
+        select: {r, p}
 
     case Repo.one(query) do
       nil -> {:error, :not_found}
-      row -> {:ok, row}
+      {row, page} -> {:ok, row, page}
     end
   end
 
@@ -1871,13 +2013,8 @@ defmodule Chathams.Ledger do
   defp with_posted_amount(%Purchase{amount: nil}), do: {:error, :not_found}
   defp with_posted_amount(%Purchase{} = purchase), do: {:ok, purchase}
 
-  defp posted(scan) do
-    case editable(scan) do
-      :ok -> {:error, :not_posted}
-      {:error, :posted} -> :ok
-      {:error, :not_found} -> {:error, :not_found}
-    end
-  end
+  defp posted(%Scan{status: status}) when status in @posted_statuses, do: :ok
+  defp posted(%Scan{}), do: {:error, :not_posted}
 
   defp attr(attrs, key) when is_map(attrs) do
     case Map.fetch(attrs, key) do
@@ -2111,28 +2248,20 @@ defmodule Chathams.Ledger do
   end
 
   defp do_post(scan, audit_context) do
-    Repo.transaction(fn ->
-      scan = Repo.get!(Scan, scan.id)
+    confirm_open_boxes!(scan)
+    insert_cash_payments!(scan, audit_context)
 
-      if scan.status != "in_review" do
-        Repo.rollback({:not_in_review, scan})
-      end
+    scan =
+      scan
+      |> Ecto.Changeset.change(
+        status: "posted",
+        posted_at: now(),
+        posted_by_id: actor_id(audit_context)
+      )
+      |> Repo.update!()
 
-      confirm_open_boxes!(scan)
-      insert_cash_payments!(scan, audit_context)
-
-      scan =
-        scan
-        |> Ecto.Changeset.change(
-          status: "posted",
-          posted_at: now(),
-          posted_by_id: actor_id(audit_context)
-        )
-        |> Repo.update!()
-
-      Audit.log!(audit_context, "app.scan_posted", %{scan_id: scan.id})
-      Repo.get!(Scan, scan.id)
-    end)
+    Audit.log!(audit_context, "app.scan_posted", %{scan_id: scan.id})
+    Repo.get!(Scan, scan.id)
   end
 
   # A box that was never flagged is accepted at its read amount. Marking it
@@ -2185,7 +2314,8 @@ defmodule Chathams.Ledger do
         method: "cash",
         received_on: scan.collected_on,
         recorded_by_id: actor_id(audit_context),
-        row_id: box.row_id
+        row_id: box.row_id,
+        cash_paid_box_read_id: box.id
       }
 
       %Payment{}

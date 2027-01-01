@@ -14,6 +14,7 @@ defmodule Chathams.LedgerTest do
   alias Chathams.Ledger.{CashPaidBoxRead, Flag, Payment, Purchase}
   alias Chathams.Scan.{BoxRead, CellRead, PageRead, RowRead}
   alias Chathams.Scans
+  alias Chathams.Scans.{Page, Scan}
 
   setup do
     start_supervised!(Chathams.Directory.InMemory)
@@ -730,9 +731,12 @@ defmodule Chathams.LedgerTest do
 
       purchase =
         Repo.one(
-          from(p in Purchase,
-            where: p.row_id == ^hd(Scans.get_scan_with_pages!(posted.id).pages).id
-          )
+          from p in Purchase,
+            join: r in Chathams.Ledger.Row,
+            on: r.id == p.row_id,
+            join: pg in Page,
+            on: pg.id == r.page_id,
+            where: pg.scan_id == ^posted.id
         )
 
       assert {:error, :posted} = Ledger.confirm_box(posted, purchase)
@@ -1240,6 +1244,357 @@ defmodule Chathams.LedgerTest do
                  audit_context: actor
                )
     end
+
+    test "updates the cash paid box read linked to the corrected payment" do
+      staff = staff_fixture()
+      actor = admin_context()
+
+      reads = [
+        page(1, [
+          printed_row(1, staff.sid, boxes: [price_box(1, "10.00"), cash_box(1, "4.00")])
+        ])
+      ]
+
+      scan = scan_with(reads)
+      {:ok, scan} = Ledger.ingest_scan(scan)
+      {:ok, posted} = Ledger.post_scan(scan)
+      payment = Repo.one(from p in Payment, where: p.staff_sid == ^staff.sid)
+      [%{rows: [%{boxes: boxes}]}] = Ledger.list_review_pages(posted)
+      cash_box = Enum.find(boxes, &match?(%CashPaidBoxRead{}, &1))
+      assert payment.cash_paid_box_read_id == cash_box.id
+
+      assert {:ok, _corrected} =
+               Ledger.correct_payment(posted, payment, "6.00", "Misread cash box",
+                 audit_context: actor
+               )
+
+      assert Decimal.equal?(
+               Repo.get!(CashPaidBoxRead, cash_box.id).amount,
+               Decimal.new("6.00")
+             )
+    end
+  end
+
+  describe "concurrent Post" do
+    test "records one cash payment when two admins post the same scan at once" do
+      {scan_id, staff_sid} =
+        unboxed_run(fn ->
+          staff = staff_fixture()
+
+          reads = [
+            page(1, [
+              printed_row(1, staff.sid, boxes: [price_box(1, "10.00"), cash_box(1, "4.00")])
+            ])
+          ]
+
+          {:ok, scan} = scan_with(reads) |> Ledger.ingest_scan()
+          {scan.id, staff.sid}
+        end)
+
+      on_exit(fn -> cleanup_scans_and_staff([scan_id], [staff_sid]) end)
+
+      results =
+        concurrently([
+          fn -> Ledger.post_scan(Repo.get!(Scan, scan_id)) end,
+          fn -> Ledger.post_scan(Repo.get!(Scan, scan_id)) end
+        ])
+
+      assert Enum.count(results, &match?({:ok, _}, &1)) == 1
+      assert Enum.count(results, &match?({:error, {:not_in_review, _}}, &1)) == 1
+      assert payment_count([scan_id]) == 1
+      assert Decimal.equal?(balance_for(staff_sid), Decimal.new("6.00"))
+    end
+
+    test "posts only one of two scans holding the same sheet" do
+      {scan_ids, staff_sid} =
+        unboxed_run(fn ->
+          staff = staff_fixture()
+
+          sheet = fn third ->
+            [price_box(1, "1.00"), price_box(2, "2.00"), price_box(3, third)]
+          end
+
+          first =
+            scan_with([
+              page(1, [printed_row(1, staff.sid, boxes: sheet.("9.00"))])
+            ])
+
+          {:ok, first} = Ledger.ingest_scan(first)
+
+          second =
+            scan_with([
+              page(1, [printed_row(1, staff.sid, boxes: sheet.("3.00"))])
+            ])
+
+          {:ok, second} = Ledger.ingest_scan(second)
+          assert Ledger.list_flags(second) == []
+
+          [%{rows: [%{boxes: [_, _, first_third]}]}] = Ledger.list_review_pages(first)
+          {:ok, _saved} = Ledger.save_box_amount(first, first_third, "3.00")
+          [%{rows: [%{boxes: [_, _, second_third]}]}] = Ledger.list_review_pages(second)
+          {:ok, _saved} = Ledger.save_box_amount(second, second_third, "9.00")
+          {[first.id, second.id], staff.sid}
+        end)
+
+      on_exit(fn -> cleanup_scans_and_staff(scan_ids, [staff_sid]) end)
+
+      results =
+        concurrently([
+          fn -> Ledger.post_scan(Repo.get!(Scan, Enum.at(scan_ids, 0))) end,
+          fn -> Ledger.post_scan(Repo.get!(Scan, Enum.at(scan_ids, 1))) end
+        ])
+
+      assert Enum.count(results, &match?({:ok, _}, &1)) == 1
+
+      blocked =
+        Enum.find_value(results, fn
+          {:error, {:blocked, blockers}} -> blockers
+          _ -> nil
+        end)
+
+      assert Enum.any?(blocked, &match?({:undecided_duplicate, _flag}, &1))
+
+      statuses =
+        unboxed_run(fn ->
+          Repo.all(from s in Scan, where: s.id in ^scan_ids, select: s.status)
+        end)
+
+      assert Enum.sort(statuses) == ["in_review", "posted"]
+    end
+  end
+
+  describe "concurrent page inclusion" do
+    test "records one cash payment when two admins include the same posted page at once" do
+      {scan_id, page_id, staff_sid} =
+        unboxed_run(fn ->
+          staff = staff_fixture()
+
+          reads = [
+            page(1, [
+              printed_row(1, staff.sid, boxes: [price_box(1, "10.00"), cash_box(1, "4.00")])
+            ])
+          ]
+
+          {:ok, scan} = scan_with(reads) |> Ledger.ingest_scan()
+          [%{page: page}] = Ledger.list_review_pages(scan)
+          {:ok, page} = Ledger.exclude_page(scan, page, :blank_page)
+          {:ok, _posted} = Ledger.post_scan(scan)
+          {scan.id, page.id, staff.sid}
+        end)
+
+      on_exit(fn -> cleanup_scans_and_staff([scan_id], [staff_sid]) end)
+
+      results =
+        concurrently([
+          fn -> Ledger.include_page(Repo.get!(Scan, scan_id), Repo.get!(Page, page_id)) end,
+          fn -> Ledger.include_page(Repo.get!(Scan, scan_id), Repo.get!(Page, page_id)) end
+        ])
+
+      assert Enum.all?(results, &match?({:ok, %Page{excluded_at: nil}}, &1))
+      assert payment_count([scan_id]) == 1
+      assert Decimal.equal?(balance_for(staff_sid), Decimal.new("6.00"))
+    end
+  end
+
+  describe "included pages" do
+    test "settles boxes and rows on an excluded page of a posted scan while included pages stay read-only" do
+      staff = staff_fixture()
+      newcomer = staff_fixture()
+
+      reads = [
+        page(1, [
+          printed_row(1, staff.sid, boxes: [price_box(1, "2.00", score: 0.4)]),
+          printed_row(2, "NEW0001", boxes: [price_box(1, "1.00", score: 0.4)])
+        ]),
+        page(2, [printed_row(1, staff.sid, boxes: [price_box(1, "5.00")])])
+      ]
+
+      {:ok, scan} = scan_with(reads) |> Ledger.ingest_scan()
+      [review_one, _review_two] = Ledger.list_review_pages(scan)
+      {:ok, _excluded} = Ledger.exclude_page(scan, review_one.page, :blank_page)
+      {:ok, posted} = Ledger.post_scan(scan)
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("5.00"))
+
+      [review_one, review_two] = Ledger.list_review_pages(posted)
+      box_two = hd(hd(review_two.rows).boxes)
+      assert {:error, :posted} = Ledger.confirm_box(posted, box_two)
+      assert {:error, :posted} = Ledger.save_box_amount(posted, box_two, "7.00")
+
+      [%{row: _printed, boxes: [printed_box]}, %{row: blank, boxes: [blank_box]}] =
+        review_one.rows
+
+      assert {:ok, %Purchase{}} = Ledger.confirm_box(posted, printed_box)
+
+      assert {:ok, %Chathams.Ledger.Row{staff_sid: sid}} =
+               Ledger.match_row(posted, blank, newcomer.sid)
+
+      assert sid == newcomer.sid
+
+      assert {:error, {:blocked, blockers}} = Ledger.include_page(posted, review_one.page)
+
+      assert Enum.any?(blockers, &match?({:open_flag, %Flag{kind: :low_score_amount}}, &1))
+
+      assert {:ok, %Purchase{}} = Ledger.save_box_amount(posted, blank_box, "1.50")
+      assert {:ok, %Page{excluded_at: nil}} = Ledger.include_page(posted, review_one.page)
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("7.00"))
+      assert Decimal.equal?(Ledger.balance(newcomer), Decimal.new("1.50"))
+    end
+
+    test "flags an included page against a posted scan and keeps its duplicate decision" do
+      staff = staff_fixture()
+
+      first =
+        scan_with([
+          page(1, [printed_row(1, staff.sid, boxes: three_price_boxes())])
+        ])
+
+      {:ok, first} = Ledger.ingest_scan(first)
+      [%{page: first_page}] = Ledger.list_review_pages(first)
+      {:ok, _excluded} = Ledger.exclude_page(first, first_page, :blank_page)
+      {:ok, first_posted} = Ledger.post_scan(first)
+
+      second =
+        scan_with([
+          page(1, [printed_row(1, staff.sid, boxes: three_price_boxes())])
+        ])
+
+      {:ok, second} = Ledger.ingest_scan(second)
+      assert Ledger.list_flags(second) == []
+      {:ok, _second_posted} = Ledger.post_scan(second)
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("6.00"))
+
+      [%{page: excluded_page}] = Ledger.list_review_pages(first_posted)
+      assert {:error, {:blocked, blockers}} = Ledger.include_page(first_posted, excluded_page)
+
+      assert Enum.any?(blockers, &match?({:undecided_duplicate, _flag}, &1))
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("6.00"))
+
+      duplicate =
+        Repo.one(
+          from d in Chathams.Ledger.DuplicateFlag,
+            where: d.page_id == ^excluded_page.id
+        )
+
+      assert duplicate.decision == nil
+      assert duplicate.match_share == 100
+      assert {:ok, _} = Ledger.decide_duplicate(first_posted, duplicate, :keep)
+      assert {:ok, %Page{excluded_at: nil}} = Ledger.include_page(first_posted, excluded_page)
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("12.00"))
+
+      [%{page: included_page}] = Ledger.list_review_pages(first_posted)
+      {:ok, _} = Ledger.exclude_page(first_posted, included_page, :blank_page)
+      assert {:ok, %Page{excluded_at: nil}} = Ledger.include_page(first_posted, included_page)
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("12.00"))
+    end
+
+    test "flags an included page against another scan still in review" do
+      staff = staff_fixture()
+
+      first =
+        scan_with([
+          page(1, [printed_row(1, staff.sid, boxes: three_price_boxes())])
+        ])
+
+      {:ok, first} = Ledger.ingest_scan(first)
+      [%{page: first_page}] = Ledger.list_review_pages(first)
+      {:ok, excluded} = Ledger.exclude_page(first, first_page, :blank_page)
+
+      second =
+        scan_with([
+          page(1, [printed_row(1, staff.sid, boxes: three_price_boxes())])
+        ])
+
+      {:ok, second} = Ledger.ingest_scan(second)
+      assert Ledger.list_flags(second) == []
+      assert {:ok, %Page{excluded_at: nil}} = Ledger.include_page(first, excluded)
+      assert [%Flag{kind: :duplicate_page, page: flagged_page}] = Ledger.list_flags(first)
+      assert flagged_page.id == excluded.id
+    end
+  end
+
+  defp unboxed_run(fun), do: Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fun)
+
+  defp concurrently(funs) do
+    parent = self()
+
+    tasks =
+      Enum.map(funs, fn fun ->
+        Task.async(fn ->
+          unboxed_run(fn ->
+            send(parent, {:ready, self()})
+
+            receive do
+              :go -> fun.()
+            after
+              10_000 -> raise "concurrent worker was not released"
+            end
+          end)
+        end)
+      end)
+
+    for %Task{pid: pid} <- tasks do
+      receive do
+        {:ready, ^pid} -> :ok
+      after
+        10_000 -> flunk("concurrent worker did not start")
+      end
+    end
+
+    for %Task{pid: pid} <- tasks, do: send(pid, :go)
+    Enum.map(tasks, &Task.await(&1, 15_000))
+  end
+
+  defp payment_count(scan_ids) do
+    unboxed_run(fn ->
+      Enum.reduce(scan_ids, 0, fn scan_id, total ->
+        %{rows: [[count]]} =
+          Repo.query!(
+            "select count(*) from payments where row_id in (select r.id from scan_rows r join scan_pages p on p.id = r.page_id where p.scan_id = $1)",
+            [scan_id]
+          )
+
+        total + count
+      end)
+    end)
+  end
+
+  defp balance_for(staff_sid), do: unboxed_run(fn -> Ledger.balance(staff_sid) end)
+
+  defp cleanup_scans_and_staff(scan_ids, staff_sids) do
+    unboxed_run(fn ->
+      Enum.each(scan_ids, &delete_scan_records!/1)
+
+      Enum.each(staff_sids, fn sid ->
+        Repo.query!("delete from staff where sid = $1", [sid])
+      end)
+    end)
+  end
+
+  defp delete_scan_records!(scan_id) do
+    rows =
+      "select r.id from scan_rows r join scan_pages p on p.id = r.page_id where p.scan_id = $1"
+
+    Repo.query!(
+      "delete from blank_audit_logs where params->>'scan_id' = $1 or params->>'page_id' in (select id::text from scan_pages where scan_id = $2)",
+      [Integer.to_string(scan_id), scan_id]
+    )
+
+    Repo.query!("delete from payments where row_id in (#{rows})", [scan_id])
+    Repo.query!("delete from purchases where row_id in (#{rows})", [scan_id])
+    Repo.query!("delete from cash_paid_box_reads where row_id in (#{rows})", [scan_id])
+
+    Repo.query!(
+      "delete from duplicate_flags where page_id in (select id from scan_pages where scan_id = $1) or matching_page_id in (select id from scan_pages where scan_id = $1)",
+      [scan_id]
+    )
+
+    Repo.query!(
+      "delete from scan_rows where page_id in (select id from scan_pages where scan_id = $1)",
+      [scan_id]
+    )
+
+    Repo.query!("delete from scan_pages where scan_id = $1", [scan_id])
+    Repo.query!("delete from scans where id = $1", [scan_id])
   end
 
   defp posted_scan(staff, amount) do
