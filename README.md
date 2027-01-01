@@ -80,8 +80,13 @@ The full contract lives in `config/runtime.exs`; the non-obvious parts are:
   URI is `https://PHX_HOST/auth/adfs/callback`. A person whose configured sid
   claim matches a staff sid sees the staff portal at `/`; anyone else signed in
   sees that they are not set up as staff.
-- `MAIL_ADAPTER` defaults to `smtp`, which needs `SMTP_RELAY`. `local` keeps
-  mail in memory for a staging host.
+- `MAIL_ADAPTER` defaults to `smtp`, which needs `SMTP_RELAY`. `SMTP_PORT`
+  defaults to 587, or 465 when `SMTP_SSL=true` selects implicit TLS.
+  `SMTP_TLS` (`always`, `if_available` by default, or `never`) and implicit TLS
+  verify the relay certificate and host name against the system CA store.
+  `SMTP_USERNAME` and `SMTP_PASSWORD` are optional and left out when empty;
+  `SMTP_AUTH` defaults to `always` when a username is set, otherwise `never`.
+  `local` keeps mail in memory for a staging host.
 - `STORAGE_BACKEND` defaults to `local`, which writes scans under
   `STORAGE_PATH` (default `/data/storage`). Set it to `s3` with
   `STORAGE_BUCKET`, `STORAGE_ACCESS_KEY_ID`, `STORAGE_SECRET_ACCESS_KEY` and,

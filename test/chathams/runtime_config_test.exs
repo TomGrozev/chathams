@@ -1,0 +1,59 @@
+defmodule Chathams.RuntimeConfigTest do
+  use ExUnit.Case, async: false
+
+  alias Chathams.RuntimeConfig
+
+  describe "mailer_options/1" do
+    test "SMTP without a username leaves the credentials out and does not authenticate" do
+      options = RuntimeConfig.mailer_options(%{"SMTP_RELAY" => "smtp.example.com"})
+
+      assert options[:adapter] == Swoosh.Adapters.SMTP
+      assert options[:relay] == "smtp.example.com"
+      assert options[:port] == 587
+      assert options[:ssl] == false
+      assert options[:tls] == :if_available
+      assert options[:auth] == :never
+      refute Keyword.has_key?(options, :username)
+      refute Keyword.has_key?(options, :password)
+      refute Keyword.has_key?(options, :sockopts)
+    end
+
+    test "SMTP with a username sends the credentials and authenticates" do
+      options =
+        RuntimeConfig.mailer_options(%{
+          "SMTP_RELAY" => "smtp.example.com",
+          "SMTP_USERNAME" => "chathams",
+          "SMTP_PASSWORD" => "secret"
+        })
+
+      assert options[:username] == "chathams"
+      assert options[:password] == "secret"
+      assert options[:auth] == :always
+    end
+
+    test "STARTTLS verifies the relay certificate and host name" do
+      options = RuntimeConfig.mailer_options(%{"SMTP_RELAY" => "smtp.example.com"})
+      tls = options[:tls_options]
+
+      assert tls[:verify] == :verify_peer
+      assert is_list(tls[:cacerts]) and tls[:cacerts] != []
+      assert tls[:server_name_indication] == ~c"smtp.example.com"
+      assert tls[:customize_hostname_check][:match_fun]
+    end
+
+    test "SMTP_SSL uses implicit TLS on port 465 with the same TLS options" do
+      options =
+        RuntimeConfig.mailer_options(%{"SMTP_RELAY" => "smtp.example.com", "SMTP_SSL" => "true"})
+
+      assert options[:ssl] == true
+      assert options[:port] == 465
+      assert options[:sockopts] == options[:tls_options]
+    end
+
+    test "the local adapter needs no relay" do
+      assert RuntimeConfig.mailer_options(%{"MAIL_ADAPTER" => "local"}) == [
+               adapter: Swoosh.Adapters.Local
+             ]
+    end
+  end
+end
