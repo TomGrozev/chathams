@@ -73,7 +73,7 @@ defmodule Chathams.MixProject do
       {:aws_signature, "~> 0.4.3"},
       {:blank,
        git: "https://github.com/TomGrozev/blank.git",
-       ref: "88e2496b485cbf24fdb652d5e00ddb8a65f0e10f"},
+       ref: "08706d544681039377ba7dd3d875d7c2b573efdc"},
       {:ueberauth_oidcc, "~> 0.4.2"},
       {:eqrcode, "~> 0.2"},
       {:image, "~> 0.62"},
