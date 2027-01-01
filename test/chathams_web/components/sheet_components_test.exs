@@ -121,6 +121,20 @@ defmodule ChathamsWeb.SheetComponentsTest do
     assert size >= 4.0 and size < 9.0
   end
 
+  test "a long staff name prints smaller so that all of it fits" do
+    name_size = fn first_name, last_name ->
+      page = page_of([staff("ABC1234", first_name, last_name)])
+      font_size(render_sheet([page], Settings.default()), "name")
+    end
+
+    assert name_size.("Ada", "Lovelace") == 11.0
+    # At 8.5 points the slot holds two lines.
+    assert name_size.("Maximiliana Alexandrina", "Featherstonehaugh") == 8.5
+
+    assert name_size.("Wolfgang Amadeus Maximilian", "Wittgenstein-Hohenzollern-Sigmaringen") <
+             8.5
+  end
+
   test "maximum-length text keeps every rectangle inside the page and unshared" do
     max_settings = struct(Setting, Map.merge(Settings.defaults(), max_strings()))
 

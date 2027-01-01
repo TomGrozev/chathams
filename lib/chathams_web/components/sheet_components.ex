@@ -20,6 +20,7 @@ defmodule ChathamsWeb.SheetComponents do
     tagline: {9.0, 1.2},
     instruction: {9.0, 1.2},
     column_heading: {8.0, 1.2},
+    name: {11.0, 1.15},
     blank_row_instruction: {7.0, 1.1},
     footer: {7.0, 1.2}
   }
@@ -58,11 +59,13 @@ defmodule ChathamsWeb.SheetComponents do
         .ledger-sheet p { margin: 0; text-rendering: geometricPrecision;
           font-family: "Ledger Digits", "Ledger Text", "Ledger Fallback", sans-serif; }
         .ledger-marker { position: absolute; }
-        .ledger-text { position: absolute; overflow: hidden; overflow-wrap: anywhere; }
+        <%!-- Nothing is clipped: TextFit keeps the lines inside the slot, and clipping
+        would cut the upper accent off a letter such as ễ. --%>
+        .ledger-text { position: absolute; overflow-wrap: anywhere; }
         .ledger-title { font-weight: 700; }
         .ledger-instruction-lead { font-weight: 700; }
         .ledger-column-heading { font-weight: 700; }
-        .ledger-name { font-size: 11pt; font-weight: 700; line-height: 1.15; }
+        .ledger-name { font-weight: 700; }
         .ledger-sid { font-size: 9pt; letter-spacing: 0.14em; line-height: 1; }
         .ledger-box { position: absolute; border: 0.3mm solid #b0b0b0; }
         .ledger-sid-cell { position: absolute; border: 0.3mm solid #b0b0b0; }
@@ -171,9 +174,11 @@ defmodule ChathamsWeb.SheetComponents do
               data-rect
               data-kind="name"
               data-row={row_number}
-              style={rect_style(Template.name_slot(row_number))}
+              style={
+                text_style(Template.name_slot(row_number), :name, [{:bold, staff_name(row.staff)}])
+              }
             >
-              {row.staff.full_name || row.staff.first_name <> " " <> row.staff.last_name}
+              {staff_name(row.staff)}
             </p>
             <p
               class="ledger-text ledger-sid"
@@ -259,6 +264,8 @@ defmodule ChathamsWeb.SheetComponents do
       {x, y}
     end
   end
+
+  defp staff_name(staff), do: staff.full_name || "#{staff.first_name} #{staff.last_name}"
 
   defp text_style(rect, kind, runs) do
     {points, line_height} = Map.fetch!(@type_scale, kind)
