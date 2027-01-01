@@ -125,12 +125,11 @@ defmodule ChathamsWeb.Admin.SettingsLive do
 
   def render(assigns), do: Blank.AdminPage.render(assigns)
 
+  # Staff can fill the first page, and the blank row instruction prints only on
+  # a blank row.
   defp preview_pages do
-    pages =
-      Accounts.list_staff()
-      |> Sheet.pages(extra_blank_sheets: 1)
-
-    [List.first(pages)]
+    first_page = Accounts.list_staff() |> Sheet.pages() |> Enum.take(1)
+    first_page ++ [Sheet.blank_page()]
   end
 
   defp preview_settings(assigns) do

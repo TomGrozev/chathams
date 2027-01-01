@@ -3,6 +3,7 @@ defmodule ChathamsWeb.Admin.SettingsLiveTest do
   # through the same connection as the test.
   use ChathamsWeb.ConnCase, async: false
 
+  import Chathams.AccountsFixtures
   import Phoenix.LiveViewTest
 
   alias Blank.Audit
@@ -70,6 +71,20 @@ defmodule ChathamsWeb.Admin.SettingsLiveTest do
       |> render_change()
 
       assert has_element?(view, "#settings-sheet-preview", "Edited ledger")
+    end
+
+    test "the preview shows a staff page and a blank page", %{conn: conn} do
+      for n <- 1..9 do
+        staff_fixture(%{first_name: "First#{n}", last_name: "Last#{n}", sid: "PRV000#{n}"})
+      end
+
+      {:ok, view, _html} = live(conn, @edit_path)
+      page = "#settings-sheet-preview [data-page]"
+
+      assert has_element?(view, "#{page}:nth-of-type(1) [data-kind=qr_code][data-row='8']")
+      assert has_element?(view, "#{page}:nth-of-type(2) [data-kind=sid_cell][data-row='1']")
+      refute has_element?(view, "#{page}:nth-of-type(2) [data-kind=qr_code]")
+      refute has_element?(view, "#{page}:nth-of-type(3)")
     end
 
     test "the single settings row cannot be deleted from the index", %{conn: conn} do
