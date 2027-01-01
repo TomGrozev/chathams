@@ -180,16 +180,34 @@ defmodule Chathams.Scans do
   """
   @spec delete_scan(Scan.t()) :: {:ok, Scan.t()} | {:error, :posted | term()}
   def delete_scan(%Scan{} = scan) do
-    if Scan.unposted?(scan) do
-      scan = Repo.preload(scan, pages: from(p in Page, order_by: p.number))
+    result =
+      Repo.transaction(fn ->
+        case Repo.one(from s in Scan, where: s.id == ^scan.id, lock: "FOR UPDATE") do
+          nil ->
+            Repo.rollback(:not_found)
 
-      with :ok <- Storage.delete_many(files(scan)) do
-        {:ok, _deleted} = Repo.delete(scan)
-        broadcast_change(scan)
-        {:ok, scan}
+          %Scan{} = locked ->
+            if Scan.unposted?(locked) do
+              locked = Repo.preload(locked, pages: from(p in Page, order_by: p.number))
+              keys = files(locked)
+
+              case Repo.delete(locked) do
+                {:ok, _deleted} -> {locked, keys}
+                {:error, reason} -> Repo.rollback(reason)
+              end
+            else
+              Repo.rollback(:posted)
+            end
+        end
+      end)
+
+    with {:ok, {deleted, keys}} <- result do
+      broadcast_change(deleted)
+
+      case Storage.delete_many(keys) do
+        :ok -> {:ok, deleted}
+        {:error, reason} -> {:error, reason}
       end
-    else
-      {:error, :posted}
     end
   end
 

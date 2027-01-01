@@ -4,8 +4,10 @@ defmodule Chathams.ScansTest do
 
   use Oban.Testing, repo: Chathams.Repo
 
+  import Chathams.AccountsFixtures
   import Chathams.ScansFixtures
 
+  alias Chathams.Ledger
   alias Chathams.Repo
   alias Chathams.Scan.ReaderStub
   alias Chathams.Scans
@@ -108,6 +110,68 @@ defmodule Chathams.ScansTest do
       assert {:error, :posted} = Scans.delete_scan(scan)
       assert Scans.get_scan(scan.id)
     end
+
+    test "refuses to delete a scan posted while deletion runs" do
+      parent = self()
+
+      {scan_id, staff_sid} =
+        unboxed_run(fn ->
+          staff = staff_fixture(%{sid: "ABC1234"})
+          scan = scan_fixture(%{status: "reading", collected_on: ~D[2026-11-01]})
+          :ok = Scans.record_reading(scan, [ReaderStub.page_read()])
+          scan = Scans.get_scan_with_pages!(scan.id)
+          {:ok, ingested} = Ledger.ingest_scan(scan)
+          {ingested.id, staff.sid}
+        end)
+
+      on_exit(fn -> cleanup_scan_and_staff(scan_id, staff_sid) end)
+      stale = unboxed_run(fn -> Repo.get!(Scan, scan_id) end)
+
+      poster =
+        Task.async(fn ->
+          unboxed_run(fn ->
+            Repo.transaction(fn ->
+              Repo.one!(from s in Scan, where: s.id == ^scan_id, lock: "FOR UPDATE")
+              send(parent, :scan_locked)
+
+              receive do
+                :post -> :ok
+              after
+                10_000 -> raise "poster was not released"
+              end
+
+              {:ok, posted} = Ledger.post_scan(Repo.get!(Scan, scan_id))
+              send(parent, :posted)
+
+              receive do
+                :commit -> :ok
+              after
+                10_000 -> raise "poster was not committed"
+              end
+
+              posted
+            end)
+          end)
+        end)
+
+      assert_receive :scan_locked, 10_000
+      send(poster.pid, :post)
+      assert_receive :posted, 10_000
+
+      deleter =
+        Task.async(fn ->
+          unboxed_run(fn ->
+            send(parent, :deleting)
+            Scans.delete_scan(stale)
+          end)
+        end)
+
+      assert_receive :deleting, 10_000
+      send(poster.pid, :commit)
+      assert {:ok, %Scan{status: "posted"}} = Task.await(poster, 15_000)
+      assert {:error, :posted} = Task.await(deleter, 15_000)
+      assert unboxed_run(fn -> Repo.get(Scan, scan_id) end)
+    end
   end
 
   describe "retry_scan/1" do
@@ -130,5 +194,37 @@ defmodule Chathams.ScansTest do
     assert Chathams.Scan.ReaderStub == Application.get_env(:chathams, :scan_reader)
     assert {:ok, [page]} = ReaderStub.read("%PDF", Chathams.Sheet.Template)
     assert page.number == 1
+  end
+
+  defp unboxed_run(fun), do: Ecto.Adapters.SQL.Sandbox.unboxed_run(Repo, fun)
+
+  defp cleanup_scan_and_staff(scan_id, staff_sid) do
+    unboxed_run(fn ->
+      rows =
+        "select r.id from scan_rows r join scan_pages p on p.id = r.page_id where p.scan_id = $1"
+
+      Repo.query!(
+        "delete from blank_audit_logs where params->>'scan_id' = $1 or params->>'page_id' in (select id::text from scan_pages where scan_id = $2)",
+        [Integer.to_string(scan_id), scan_id]
+      )
+
+      Repo.query!("delete from payments where row_id in (#{rows})", [scan_id])
+      Repo.query!("delete from purchases where row_id in (#{rows})", [scan_id])
+      Repo.query!("delete from cash_paid_box_reads where row_id in (#{rows})", [scan_id])
+
+      Repo.query!(
+        "delete from duplicate_flags where page_id in (select id from scan_pages where scan_id = $1) or matching_page_id in (select id from scan_pages where scan_id = $1)",
+        [scan_id]
+      )
+
+      Repo.query!(
+        "delete from scan_rows where page_id in (select id from scan_pages where scan_id = $1)",
+        [scan_id]
+      )
+
+      Repo.query!("delete from scan_pages where scan_id = $1", [scan_id])
+      Repo.query!("delete from scans where id = $1", [scan_id])
+      Repo.query!("delete from staff where sid = $1", [staff_sid])
+    end)
   end
 end
