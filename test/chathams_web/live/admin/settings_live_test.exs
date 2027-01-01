@@ -69,7 +69,18 @@ defmodule ChathamsWeb.Admin.SettingsLiveTest do
       |> form("#settings-form", item_params: %{sheet_title: "Edited ledger"})
       |> render_change()
 
-      assert render(view) =~ "Edited ledger"
+      assert has_element?(view, "#settings-sheet-preview", "Edited ledger")
+    end
+
+    test "the single settings row cannot be deleted from the index", %{conn: conn} do
+      Settings.ensure_exists!()
+      {:ok, view, _html} = live(conn, "/admin/settings/chathams")
+      render_async(view)
+
+      render_click(view, "delete", %{"id" => "1"})
+
+      assert %{id: 1} = Chathams.Repo.get(Chathams.Settings.Setting, 1)
+      assert Settings.get(:sheet_title) == "Chathams ledger"
     end
 
     test "each saved change writes a Blank audit log entry", %{conn: conn, user: user} do
