@@ -55,6 +55,34 @@ defmodule ChathamsWeb.Admin.SettingsLiveTest do
       assert Settings.get(:review_threshold) == 0.9
     end
 
+    test "rejects a number above its bound and keeps the old one", %{conn: conn} do
+      {:ok, view, _html} = live(conn, @edit_path)
+
+      view
+      |> form("#settings-form", item_params: %{reminder_interval_weeks: "53"})
+      |> render_submit()
+
+      assert has_element?(view, "p", ~r/must be less than or equal to 52/)
+      assert Settings.get(:reminder_interval_weeks) == 2
+    end
+
+    test "saves other settings when a stored value is outside a bound", %{conn: conn} do
+      Settings.ensure_exists!()
+
+      Settings.get()
+      |> Ecto.Changeset.change(scan_retention_days: 9999)
+      |> Chathams.Repo.update!()
+
+      {:ok, view, _html} = live(conn, @edit_path)
+
+      view
+      |> form("#settings-form", item_params: %{review_threshold: "0.75"})
+      |> render_submit()
+
+      assert Settings.get(:review_threshold) == 0.75
+      assert Settings.get(:scan_retention_days) == 9999
+    end
+
     test "shows the ledger sheet preview on the sheet text settings page", %{conn: conn} do
       {:ok, view, _html} = live(conn, @edit_path)
 

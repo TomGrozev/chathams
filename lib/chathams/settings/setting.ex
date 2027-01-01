@@ -126,19 +126,38 @@ defmodule Chathams.Settings.Setting do
       greater_than_or_equal_to: 0,
       less_than_or_equal_to: 1
     )
-    |> validate_number(:duplicate_min_filled_boxes, greater_than_or_equal_to: 1)
+    # Bounds fit each column and keep the setting meaningful: a ledger row has
+    # ten price boxes, a reminder interval or firm-text wait longer than a year
+    # never reaches a staff member, scan retention counts at most ten years,
+    # and the money limit fits the numeric(10,2) column.
+    |> validate_number(:duplicate_min_filled_boxes,
+      greater_than_or_equal_to: 1,
+      less_than_or_equal_to: 10
+    )
     |> validate_number(:duplicate_match_share,
       greater_than_or_equal_to: 1,
       less_than_or_equal_to: 100
     )
-    |> validate_number(:scan_retention_days, greater_than_or_equal_to: 0)
-    |> validate_number(:reminder_limit, greater_than_or_equal_to: 0)
-    |> validate_number(:reminder_interval_weeks, greater_than_or_equal_to: 1)
+    |> validate_number(:scan_retention_days,
+      greater_than_or_equal_to: 0,
+      less_than_or_equal_to: 3650
+    )
+    |> validate_number(:reminder_limit,
+      greater_than_or_equal_to: 0,
+      less_than_or_equal_to: Decimal.new("99999999.99")
+    )
+    |> validate_number(:reminder_interval_weeks,
+      greater_than_or_equal_to: 1,
+      less_than_or_equal_to: 52
+    )
     |> validate_number(:reminder_weekday,
       greater_than_or_equal_to: 1,
       less_than_or_equal_to: 7
     )
-    |> validate_number(:reminders_before_firm, greater_than_or_equal_to: 1)
+    |> validate_number(:reminders_before_firm,
+      greater_than_or_equal_to: 1,
+      less_than_or_equal_to: 52
+    )
     |> validate_format(:email_sender, ~r/^[^@\s]+@[^@\s]+$/, message: "must be an email address")
     |> validate_length(:reminder_text_normal, max: 2000)
     |> validate_length(:reminder_text_firm, max: 2000)
