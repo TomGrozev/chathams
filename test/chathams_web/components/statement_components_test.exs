@@ -1,5 +1,6 @@
 defmodule ChathamsWeb.StatementComponentsTest do
-  use ChathamsWeb.ConnCase, async: true
+  # Not async: the time zone test changes the global :time_zone setting.
+  use ChathamsWeb.ConnCase, async: false
 
   import Phoenix.LiveViewTest
 
@@ -7,7 +8,38 @@ defmodule ChathamsWeb.StatementComponentsTest do
   alias ChathamsWeb.StatementComponents
 
   test "shows the year on dates and the time on a reminder" do
-    statement = %{
+    html =
+      render_component(&StatementComponents.statement/1,
+        statement: statement(~U[2026-11-09 08:05:00Z])
+      )
+
+    assert html =~ "1 November 2026"
+    assert html =~ "21 October 2026"
+    assert html =~ "9 November 2026, 08:05"
+  end
+
+  test "shows the reminder time in the configured time zone" do
+    original = Application.get_env(:chathams, :time_zone)
+    Application.put_env(:chathams, :time_zone, "Asia/Tokyo")
+
+    on_exit(fn ->
+      case original do
+        nil -> Application.delete_env(:chathams, :time_zone)
+        zone -> Application.put_env(:chathams, :time_zone, zone)
+      end
+    end)
+
+    html =
+      render_component(&StatementComponents.statement/1,
+        statement: statement(~U[2026-11-09 08:05:00Z])
+      )
+
+    assert html =~ "9 November 2026, 17:05"
+    refute html =~ "08:05"
+  end
+
+  defp statement(sent_at) do
+    %{
       staff: %{sid: "ABC1234", first_name: "Ada", last_name: "Lovelace"},
       balance: Decimal.new("20.00"),
       entries: [
@@ -27,7 +59,7 @@ defmodule ChathamsWeb.StatementComponentsTest do
           reminders: [
             %{
               sent_on: ~D[2026-11-09],
-              sent_at: ~U[2026-11-09 08:05:00Z],
+              sent_at: sent_at,
               level: :normal,
               balance: Decimal.new("20.00")
             }
@@ -36,11 +68,5 @@ defmodule ChathamsWeb.StatementComponentsTest do
         }
       ]
     }
-
-    html = render_component(&StatementComponents.statement/1, statement: statement)
-
-    assert html =~ "1 November 2026"
-    assert html =~ "21 October 2026"
-    assert html =~ "9 November 2026, 08:05"
   end
 end
