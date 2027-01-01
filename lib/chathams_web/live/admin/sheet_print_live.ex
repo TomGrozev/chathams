@@ -15,25 +15,35 @@ defmodule ChathamsWeb.Admin.SheetPrintLive do
 
   @impl Phoenix.LiveView
   def mount(_params, _session, socket) do
-    extra = 0
-
     {:ok,
      socket
      |> assign(:settings, Settings.get())
-     |> assign(:extra_blank_sheets, extra)
-     |> assign(:pages, build_pages(extra))
-     |> assign(:form, to_form(%{"extra_blank_sheets" => Integer.to_string(extra)}, as: :print)),
-     layout: false}
+     |> assign(:pages, build_pages(0))
+     |> assign(:form, to_form(%{"extra_blank_sheets" => "0"}, as: :print)), layout: false}
   end
 
   @impl Phoenix.LiveView
-  def handle_event("change-extra", %{"print" => %{"extra_blank_sheets" => value}}, socket) do
-    extra = parse_extra(value)
+  def handle_event(
+        "change-extra",
+        %{"print" => %{"extra_blank_sheets" => value} = params},
+        socket
+      ) do
+    case parse_extra(value) do
+      {:ok, extra} ->
+        {:noreply,
+         socket
+         |> assign(:pages, build_pages(extra))
+         |> assign(:form, to_form(params, as: :print))}
 
-    {:noreply,
-     socket
-     |> assign(:extra_blank_sheets, extra)
-     |> assign(:pages, build_pages(extra))}
+      {:error, message} ->
+        errors = [extra_blank_sheets: {message, []}]
+        {:noreply, assign(socket, :form, to_form(params, as: :print, errors: errors))}
+    end
+  end
+
+  # A click can arrive before the browser has disabled the button.
+  def handle_event("print", _params, %{assigns: %{form: %{errors: [_ | _]}}} = socket) do
+    {:noreply, socket}
   end
 
   def handle_event("print", _params, socket) do
@@ -45,15 +55,12 @@ defmodule ChathamsWeb.Admin.SheetPrintLive do
     |> Sheet.pages(extra_blank_sheets: extra)
   end
 
-  defp parse_extra(value) when is_binary(value) do
+  defp parse_extra(value) do
     case Integer.parse(value) do
-      {extra, ""} when extra >= 0 and extra <= 50 -> extra
-      _ -> 0
+      {extra, ""} when extra in 0..50 -> {:ok, extra}
+      _ -> {:error, "must be a whole number from 0 to 50"}
     end
   end
-
-  defp parse_extra(value) when is_integer(value) and value >= 0 and value <= 50, do: value
-  defp parse_extra(_), do: 0
 
   @impl Phoenix.LiveView
   def render(assigns) do
@@ -78,10 +85,12 @@ defmodule ChathamsWeb.Admin.SheetPrintLive do
           />
         </.form>
 
-        <.button id="print-sheets" phx-click="print" variant="primary">Print</.button>
+        <.button id="print-sheets" phx-click="print" variant="primary" disabled={@form.errors != []}>
+          Print
+        </.button>
       </div>
 
-      <div class="ledger-preview">
+      <div class={["ledger-preview", @form.errors != [] && "print:hidden"]}>
         <ChathamsWeb.SheetComponents.ledger_sheet
           pages={@pages}
           settings={@settings}
