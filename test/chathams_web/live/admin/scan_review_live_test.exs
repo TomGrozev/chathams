@@ -229,7 +229,7 @@ defmodule ChathamsWeb.Admin.ScanReviewLiveTest do
     # The page is posted now, so an event sent without its control is refused.
     render_click(view, "select", %{"ref" => "p-#{box_flag.box.id}"})
     refute has_element?(view, "#amount-form")
-    render_submit(view, "commit", %{"amount" => "9.00"})
+    render_submit(view, "commit", %{"ref" => "p-#{box_flag.box.id}", "amount" => "9.00"})
     assert render(view) =~ "This scan is already posted."
     assert Decimal.equal?(Ledger.balance(staff), "21.00")
   end
@@ -295,6 +295,25 @@ defmodule ChathamsWeb.Admin.ScanReviewLiveTest do
 
     view |> form("#owner-search", %{query: newcomer.sid}) |> render_submit()
     assert row_owner(posted, row_flag.row.id) == newcomer.sid
+  end
+
+  test "an amount typed for one box never reaches another box", ctx do
+    typed = %{"ref" => "p-#{ctx.b2.id}", "amount" => "9.99"}
+
+    # A reconnect opens the first flag and replays the form of the box that was
+    # open before it.
+    {:ok, view, _html} = live(ctx.conn, "/admin/scans/#{ctx.scan.id}/review")
+    render_change(view, "draft", typed)
+    assert has_element?(view, "#commit", "Confirm 1.20")
+
+    render_submit(view, "commit", typed)
+    assert has_element?(view, "#box-p-#{ctx.b1.id}[aria-pressed=true]")
+    assert Decimal.equal?(Ledger.will_post(ctx.scan).purchase_total, "5.50")
+
+    view |> element("#box-p-#{ctx.b2.id}") |> render_click()
+    render_change(view, "draft", typed)
+    assert has_element?(view, "#commit", "Save 9.99")
+    assert has_element?(view, "#amount-form input[name=ref][value='p-#{ctx.b2.id}']")
   end
 
   defp row_owner(scan, row_id) do

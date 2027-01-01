@@ -759,6 +759,7 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
       <.form
         for={%{}}
         id="owner-search"
+        phx-auto-recover="ignore"
         phx-change="search_owners"
         phx-submit="pick_first_owner"
         class="space-y-1"
@@ -862,6 +863,7 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
   defp amount_form(assigns) do
     ~H"""
     <.form for={%{}} id="amount-form" phx-change="draft" phx-submit="commit" class="rv-amount">
+      <input type="hidden" name="ref" value={@ref} />
       <label for={"amount-#{@ref}"} class="rv-label">Amount</label>
       <div class="rv-amount-row">
         <span class="rv-amount-field">
@@ -940,11 +942,17 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
     {:noreply, select(socket, ref)}
   end
 
+  # A reconnect replays the form that was open before it, and a second Enter can
+  # arrive after the first moved on. Both name a box that is no longer open.
+  def handle_event(event, %{"ref" => ref}, %{assigns: %{ref: open_ref}} = socket)
+      when event in ["draft", "commit"] and ref != open_ref,
+      do: {:noreply, socket}
+
   def handle_event("draft", %{"amount" => amount}, socket),
     do: {:noreply, assign(socket, draft: amount, amount_error: nil)}
 
-  def handle_event("commit", %{"amount" => amount}, socket) do
-    %{scan: scan, ref: ref} = socket.assigns
+  def handle_event("commit", %{"ref" => ref, "amount" => amount}, socket) do
+    scan = socket.assigns.scan
 
     result =
       case Map.get(socket.assigns.index, ref) do
