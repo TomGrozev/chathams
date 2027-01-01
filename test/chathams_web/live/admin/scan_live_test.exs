@@ -134,6 +134,23 @@ defmodule ChathamsWeb.Admin.ScanLiveTest do
     assert has_element?(view, "#scan-review-link[href='/admin/scans/#{review.id}/review']")
   end
 
+  test "a posted scan links to its review screen, and a reading one does not", %{conn: conn} do
+    for status <- ["posted", "expired"] do
+      scan = scan_fixture(%{status: status, posted_at: DateTime.utc_now()})
+      {:ok, view, _html} = live(conn, "/admin/scans/#{scan.id}")
+
+      assert has_element?(
+               view,
+               "#scan-posted-pages[href='/admin/scans/#{scan.id}/review']",
+               "View pages or include an excluded page"
+             )
+    end
+
+    reading = scan_fixture(%{status: "reading"})
+    {:ok, view, _html} = live(conn, "/admin/scans/#{reading.id}")
+    refute has_element?(view, "a[href$='/review']")
+  end
+
   test "a failed reading shows Retry and Delete; retry moves it back to reading", %{conn: conn} do
     failed = scan_fixture(%{status: "failed", read_error: "Reading failed: bad pdf"})
 

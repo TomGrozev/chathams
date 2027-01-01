@@ -288,13 +288,20 @@ defmodule ChathamsWeb.Admin.ScanLive do
           </button>
         </div>
 
-        <div :if={Ledger.posted?(@scan)} class="mt-4">
+        <div :if={Ledger.posted?(@scan)} class="mt-4 flex flex-wrap gap-x-5 gap-y-2">
           <.link
             navigate={Path.join(@path_prefix, "/scans/#{@scan.id}/corrections")}
             id="scan-corrections"
             class="link font-semibold"
           >
             Correct a posted amount
+          </.link>
+          <.link
+            navigate={Path.join(@path_prefix, "/scans/#{@scan.id}/review")}
+            id="scan-posted-pages"
+            class="link font-semibold"
+          >
+            View pages or include an excluded page
           </.link>
         </div>
 
