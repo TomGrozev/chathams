@@ -86,44 +86,42 @@ defmodule Chathams.Release do
   end
 
   defp register_admin(repo, email, password) do
-    case repo.get_by(User, email: email) do
-      nil ->
-        with {:ok, user} <-
-               Accounts.register_user(%{email: email, password: password}, repo: repo),
-             {:ok, _user} <- grant_admin(user) do
-          Logger.info("created admin #{email}")
-          :ok
-        else
-          {:error, %Ecto.Changeset{} = changeset} ->
-            raise "could not create admin #{email}: #{inspect(changeset.errors)}"
+    {:ok, :ok} =
+      repo.transaction(fn ->
+        case repo.get_by(User, email: email) do
+          nil -> register_new_admin(repo, email, password)
+          %User{roles: roles} -> ensure_admin!(email, roles)
         end
+      end)
 
-      %User{roles: roles} = user ->
-        handle_existing(email, user, roles)
+    :ok
+  end
+
+  defp ensure_admin!(email, roles) do
+    if :admin in roles do
+      Logger.info("admin #{email} already exists")
+      :ok
+    else
+      raise "#{email} already belongs to a user who is not an admin; refusing to change its roles"
     end
   end
 
-  defp handle_existing(email, user, roles) do
-    cond do
-      :admin in roles ->
-        Logger.info("admin #{email} already exists")
-        :ok
+  # Raising inside the transaction rolls back the user insert when the role
+  # grant fails, so a rerun starts from a clean slate.
+  defp register_new_admin(repo, email, password) do
+    case Accounts.register_user(%{email: email, password: password}, repo: repo) do
+      {:ok, user} ->
+        grant_new_admin!(email, user)
 
-      # A previous run registered the address and then failed to add the
-      # role. An address that already has any other role belongs to someone,
-      # so it is never silently made an admin.
-      roles == [] ->
-        grant_admin!(email, user)
-
-      true ->
-        raise "#{email} already belongs to a user who is not an admin; refusing to change its roles"
+      {:error, %Ecto.Changeset{} = changeset} ->
+        raise "could not create admin #{email}: #{inspect(changeset.errors)}"
     end
   end
 
-  defp grant_admin!(email, user) do
+  defp grant_new_admin!(email, user) do
     case grant_admin(user) do
       {:ok, _user} ->
-        Logger.info("granted admin to #{email}")
+        Logger.info("created admin #{email}")
         :ok
 
       {:error, %Ecto.Changeset{} = changeset} ->
