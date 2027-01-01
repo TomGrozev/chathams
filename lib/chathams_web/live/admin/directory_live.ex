@@ -180,7 +180,12 @@ defmodule ChathamsWeb.Admin.DirectoryLive do
   end
 
   defp error_text([]), do: nil
-  defp error_text(_errors), do: "Some selected entries could not be imported."
+
+  defp error_text(errors) do
+    sids = Enum.map(errors, fn {sid, _changeset} -> sid end)
+
+    "Could not import #{count_text(length(sids), "staff member", "staff members")}: #{Enum.join(sids, ", ")}."
+  end
 
   defp count_text(1, singular, _plural), do: "1 #{singular}"
   defp count_text(count, _singular, plural), do: "#{count} #{plural}"

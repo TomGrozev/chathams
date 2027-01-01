@@ -107,6 +107,20 @@ defmodule ChathamsWeb.Admin.DirectoryLiveTest do
       assert Accounts.get_staff!("SKP0001").first_name == staff.first_name
       assert render(view) =~ "already in the Directory"
     end
+
+    test "names the sids of entries that failed to import", %{conn: conn} do
+      entry_fixture(%{sid: "BAD0001", first_name: nil, last_name: nil})
+
+      {:ok, view, _html} = live(conn, @path)
+      view |> form("#directory-search-form", %{query: "BAD0001"}) |> render_change()
+      view |> element("#directory-results-form") |> render_change(%{"sids" => ["BAD0001"]})
+      view |> element("#directory-import") |> render_click()
+
+      summary = render(view)
+      assert summary =~ "BAD0001"
+      refute summary =~ "Some selected entries could not be imported"
+      assert Repo.aggregate(Staff, :count) == 0
+    end
   end
 
   describe "the staff pages" do
