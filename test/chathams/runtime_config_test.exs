@@ -58,6 +58,38 @@ defmodule Chathams.RuntimeConfigTest do
   end
 
   describe "cron_time_zone/2" do
+    test "keeps other plugins such as Lifeline when setting the Cron time zone" do
+      plugins = [
+        {Oban.Plugins.Lifeline, rescue_after: {2, :hours}},
+        {Oban.Plugins.Cron, crontab: [{"0 8 * * *", Chathams.Reminders.Worker}]}
+      ]
+
+      updated = RuntimeConfig.cron_time_zone(plugins, "Pacific/Auckland")
+
+      assert {Oban.Plugins.Lifeline, [rescue_after: {2, :hours}]} in updated
+
+      conf = Oban.Config.new(repo: Chathams.Repo, queues: [], plugins: updated)
+
+      assert {Oban.Lifeline, [rescue_after: {2, :hours}]} in conf.plugins
+    end
+
+    test "the application's own Oban config has Lifeline for interrupted reads" do
+      config = Config.Reader.read!(Path.expand("../../config/config.exs", __DIR__), env: :prod)
+
+      plugins =
+        config
+        |> Keyword.fetch!(:chathams)
+        |> Keyword.fetch!(Oban)
+        |> Keyword.fetch!(:plugins)
+
+      assert {Oban.Plugins.Lifeline, [rescue_after: {2, :hours}]} in plugins
+
+      updated = RuntimeConfig.cron_time_zone(plugins, "Pacific/Auckland")
+      conf = Oban.Config.new(repo: Chathams.Repo, queues: [], plugins: updated)
+
+      assert {Oban.Lifeline, [rescue_after: {2, :hours}]} in conf.plugins
+    end
+
     test "schedules the Cron plugin in the given time zone" do
       plugins = [
         {Oban.Plugins.Cron, crontab: [{"0 8 * * *", Chathams.Reminders.Worker}]}

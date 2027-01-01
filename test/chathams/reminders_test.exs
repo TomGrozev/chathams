@@ -116,6 +116,47 @@ defmodule Chathams.RemindersTest do
       assert length(Reminders.list_reminders(first)) == 1
     end
 
+    test "a run after an interruption sends only to staff not yet claimed" do
+      first =
+        staff_fixture(%{
+          first_name: "Ada",
+          last_name: "Lovelace",
+          email: "ada@example.com",
+          not_in_directory: false
+        })
+
+      second =
+        staff_fixture(%{
+          first_name: "Grace",
+          last_name: "Hopper",
+          email: "grace@example.com",
+          not_in_directory: false
+        })
+
+      posted_scan(first, "20.00", %{collected_on: ~D[2026-11-01]})
+      posted_scan(second, "20.00", %{collected_on: ~D[2026-11-01]})
+
+      Repo.insert!(%Reminder{
+        staff_sid: first.sid,
+        sent_on: ~D[2026-11-09],
+        sent_at: ~U[2026-11-09 08:00:00Z],
+        balance: Decimal.new("20.00"),
+        amount_due: Decimal.new("20.00"),
+        level: :normal
+      })
+
+      today(~D[2026-11-09])
+      assert :ok = run_daily()
+
+      assert_email_sent(fn email ->
+        assert email.to == [{"Grace Hopper", "grace@example.com"}]
+      end)
+
+      assert_no_email_sent()
+      assert length(Reminders.list_reminders(first)) == 1
+      assert [%{sent_on: ~D[2026-11-09]}] = Reminders.list_reminders(second)
+    end
+
     test "backoff reads the Oban job and waits one hour" do
       assert Worker.backoff(build_job(Worker, %{})) == 3600
     end
