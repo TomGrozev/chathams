@@ -50,10 +50,10 @@ defmodule Chathams.RuntimeConfigTest do
       assert options[:sockopts] == options[:tls_options]
     end
 
-    test "the local adapter needs no relay" do
-      assert RuntimeConfig.mailer_options(%{"MAIL_ADAPTER" => "local"}) == [
-               adapter: Swoosh.Adapters.Local
-             ]
+    test "refuses the local adapter, which stores mail in memory and sends nothing" do
+      assert_raise RuntimeError, ~r/MAIL_ADAPTER=local/, fn ->
+        RuntimeConfig.mailer_options(%{"MAIL_ADAPTER" => "local"})
+      end
     end
   end
 

@@ -146,10 +146,9 @@ if config_env() == :prod do
 
   # ## Mail
   #
-  # MAIL_ADAPTER selects the Swoosh adapter: "smtp" (default) or "local"
-  # (in-memory, for a staging host with no relay). SMTP_RELAY is required for
-  # smtp. SMTP_PORT defaults to 587, or 465 when SMTP_SSL is true. SMTP_SSL
-  # selects implicit TLS for a relay on port 465. SMTP_TLS defaults to
+  # MAIL_ADAPTER selects the Swoosh adapter: "smtp" (default). SMTP_RELAY is
+  # required for smtp. SMTP_PORT defaults to 587, or 465 when SMTP_SSL is true.
+  # SMTP_SSL selects implicit TLS for a relay on port 465. SMTP_TLS defaults to
   # "if_available"; STARTTLS and implicit TLS both verify the relay's
   # certificate and host name against the system CA certificates.
   # SMTP_USERNAME and SMTP_PASSWORD are optional; when either is empty it is
@@ -157,11 +156,6 @@ if config_env() == :prod do
   # "never".
   mail_options = Chathams.RuntimeConfig.mailer_options(System.get_env())
   config :chathams, Chathams.Mailer, mail_options
-
-  if mail_options[:adapter] == Swoosh.Adapters.Local do
-    # prod.exs disables Swoosh's in-memory storage; the local adapter needs it.
-    config :swoosh, local: true
-  end
 
   # ## Scan file storage
   #

@@ -7,8 +7,11 @@ defmodule Chathams.RuntimeConfig do
   @doc """
   Builds the Swoosh mailer configuration from environment variables.
 
-  Reads `MAIL_ADAPTER` ("smtp" or "local"), `SMTP_RELAY`, `SMTP_PORT`,
-  `SMTP_SSL`, `SMTP_TLS`, `SMTP_AUTH`, `SMTP_USERNAME` and `SMTP_PASSWORD`.
+  Reads `MAIL_ADAPTER` ("smtp"), `SMTP_RELAY`, `SMTP_PORT`, `SMTP_SSL`,
+  `SMTP_TLS`, `SMTP_AUTH`, `SMTP_USERNAME` and `SMTP_PASSWORD`.
+
+  Refuses `MAIL_ADAPTER=local`: the in-memory adapter makes the app look as if
+  it sent mail that reaches nobody.
   """
   @spec mailer_options(map()) :: Keyword.t()
   def mailer_options(env) do
@@ -17,11 +20,15 @@ defmodule Chathams.RuntimeConfig do
         smtp_options(env)
 
       "local" ->
-        [adapter: Swoosh.Adapters.Local]
+        raise """
+        environment variable MAIL_ADAPTER=local stores mail in memory and sends nothing.
+        Set MAIL_ADAPTER=smtp and SMTP_RELAY.
+        See README.md, section "Deploy", for the full environment contract.
+        """
 
       other ->
         raise """
-        environment variable MAIL_ADAPTER must be "smtp" or "local", got: #{inspect(other)}
+        environment variable MAIL_ADAPTER must be "smtp", got: #{inspect(other)}
         """
     end
   end

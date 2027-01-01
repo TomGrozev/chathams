@@ -87,7 +87,8 @@ The full contract lives in `config/runtime.exs`; the non-obvious parts are:
   verify the relay certificate and host name against the system CA store.
   `SMTP_USERNAME` and `SMTP_PASSWORD` are optional and left out when empty;
   `SMTP_AUTH` defaults to `always` when a username is set, otherwise `never`.
-  `local` keeps mail in memory for a staging host.
+  `local` stores mail in memory and sends nothing, so a production boot refuses
+  it; use `smtp` with `SMTP_RELAY`.
 - `STORAGE_BACKEND` defaults to `local`, which writes scans under
   `STORAGE_PATH` (default `/data/storage`). Set it to `s3` with
   `STORAGE_BUCKET`, `STORAGE_ACCESS_KEY_ID`, `STORAGE_SECRET_ACCESS_KEY` and,
