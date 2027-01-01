@@ -2,6 +2,7 @@ defmodule Chathams.ProductsTest do
   use Chathams.DataCase, async: true
 
   alias Blank.Audit
+  alias Blank.Audit.AuditLog
   alias Chathams.Products
   alias Chathams.Products.Product
 
@@ -158,6 +159,16 @@ defmodule Chathams.ProductsTest do
       assert {:ok, %Product{name: "Renamed"}} =
                Products.update_product(product, %{name: "Renamed"})
 
+      assert Audit.list_all(where: [action: "app.product_price_changed"]) == []
+    end
+
+    test "keeps the old price when the price change entry cannot be written" do
+      product = product_fixture(%{price: "2.50"})
+      audit_context = %{AuditLog.system() | params: %{unwritable: self()}}
+
+      assert catch_error(Products.update_product(product, %{price: "3.25"}, audit_context))
+
+      assert Products.get_product!(product.id).price == Decimal.new("2.50")
       assert Audit.list_all(where: [action: "app.product_price_changed"]) == []
     end
 

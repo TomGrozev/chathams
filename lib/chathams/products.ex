@@ -83,19 +83,23 @@ defmodule Chathams.Products do
   Updates a product, usually its price or available flag.
 
   A changed price also writes an `app.product_price_changed` audit entry with
-  the old and new price, so the log is readable as a price history.
+  the old and new price, so the log is readable as a price history. The update
+  and that entry are written in one transaction, so one cannot exist without
+  the other.
   """
   @spec update_product(Product.t(), map(), AuditLog.t()) ::
           {:ok, Product.t()} | {:error, Ecto.Changeset.t()}
   def update_product(%Product{} = product, attrs, audit_context \\ AuditLog.system()) do
-    case BlankContext.update(Repo, audit_context, product, attrs) do
-      {:ok, updated} ->
-        log_price_change(product.price, updated, audit_context)
-        {:ok, updated}
+    Repo.transaction(fn ->
+      case BlankContext.update(Repo, audit_context, product, attrs) do
+        {:ok, updated} ->
+          log_price_change(product.price, updated, audit_context)
+          updated
 
-      error ->
-        error
-    end
+        {:error, changeset} ->
+          Repo.rollback(changeset)
+      end
+    end)
   end
 
   defp log_price_change(nil, _updated, _audit_context), do: :ok
