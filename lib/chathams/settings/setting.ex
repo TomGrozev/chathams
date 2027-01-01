@@ -144,22 +144,46 @@ defmodule Chathams.Settings.Setting do
     |> validate_length(:reminder_text_firm, max: 2000)
     |> validate_length(:bank_details, max: 500)
     |> validate_length(:email_sender, max: 254)
-    |> validate_length(:sheet_title, max: 40)
+    |> validate_length(:sheet_title, max: 30)
     |> validate_length(:sheet_tagline, max: 80)
     |> validate_length(:sheet_instruction_1_lead, max: 30)
-    |> validate_length(:sheet_instruction_1_body, max: 150)
     |> validate_length(:sheet_instruction_2_lead, max: 30)
-    |> validate_length(:sheet_instruction_2_body, max: 150)
     |> validate_length(:sheet_instruction_3_lead, max: 30)
-    |> validate_length(:sheet_instruction_3_body, max: 150)
     |> validate_length(:sheet_instruction_4_lead, max: 30)
-    |> validate_length(:sheet_instruction_4_body, max: 150)
+    |> validate_block([:sheet_instruction_1_lead, :sheet_instruction_1_body], 130)
+    |> validate_block([:sheet_instruction_2_lead, :sheet_instruction_2_body], 110)
+    |> validate_block([:sheet_instruction_3_lead, :sheet_instruction_3_body], 110)
+    |> validate_block(
+      [:sheet_instruction_4_lead, :sheet_instruction_4_body, :sheet_portal_address],
+      110
+    )
     |> validate_length(:sheet_purchases_heading, max: 20)
-    |> validate_length(:sheet_cash_paid_heading, max: 20)
+    |> validate_length(:sheet_cash_paid_heading, max: 18)
     |> validate_length(:sheet_blank_row_instruction, max: 80)
     |> validate_length(:sheet_footer_line_1, max: 60)
     |> validate_length(:sheet_footer_line_2, max: 100)
-    |> validate_length(:sheet_portal_address, max: 120)
     |> validate_length(:not_staff_text, max: 200)
+  end
+
+  # The texts of one instruction block print in one slot. Only changed texts get
+  # the error, so a block saved under an older limit does not stop other settings
+  # from being saved.
+  defp validate_block(changeset, fields, max) do
+    length = fields |> Enum.map(&String.length(get_field(changeset, &1) || "")) |> Enum.sum()
+
+    if length > max do
+      fields
+      |> Enum.filter(&changed?(changeset, &1))
+      |> Enum.reduce(changeset, fn field, changeset ->
+        add_error(
+          changeset,
+          field,
+          "the texts of this instruction can be at most %{max} characters together",
+          max: max
+        )
+      end)
+    else
+      changeset
+    end
   end
 end

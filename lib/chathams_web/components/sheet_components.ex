@@ -10,8 +10,19 @@ defmodule ChathamsWeb.SheetComponents do
   import Phoenix.HTML, only: [raw: 1]
 
   alias Chathams.Sheet.Template
+  alias Chathams.Sheet.TextFit
 
   @qr_error_correction :m
+
+  # Full font size in points and line height of each kind of text.
+  @type_scale %{
+    title: {19.0, 1.0},
+    tagline: {9.0, 1.2},
+    instruction: {9.0, 1.2},
+    column_heading: {8.0, 1.2},
+    blank_row_instruction: {7.0, 1.1},
+    footer: {7.0, 1.2}
+  }
 
   attr :pages, :list, required: true
   attr :settings, :map, required: true
@@ -42,18 +53,17 @@ defmodule ChathamsWeb.SheetComponents do
         .ledger-sheet * { box-sizing: border-box; }
         .ledger-page { position: relative; overflow: hidden; width: 297mm; height: 210mm;
           background: #fff; color: #000; margin: 0 auto; }
-        .ledger-sheet p { margin: 0; font-family: "Ledger Digits", "Ledger Text", "Ledger Fallback", sans-serif; }
+        <%!-- geometricPrecision keeps the browser from rounding letter widths to whole
+        pixels, so lines are as long as Chathams.Sheet.TextFit expects. --%>
+        .ledger-sheet p { margin: 0; text-rendering: geometricPrecision;
+          font-family: "Ledger Digits", "Ledger Text", "Ledger Fallback", sans-serif; }
         .ledger-marker { position: absolute; }
-        .ledger-text { position: absolute; overflow: hidden; }
-        .ledger-title { font-size: 19pt; font-weight: 700; line-height: 1; }
-        .ledger-tagline { font-size: 9pt; line-height: 1.2; }
-        .ledger-instruction { font-size: 9pt; line-height: 1.2; }
+        .ledger-text { position: absolute; overflow: hidden; overflow-wrap: anywhere; }
+        .ledger-title { font-weight: 700; }
         .ledger-instruction-lead { font-weight: 700; }
-        .ledger-column-heading { font-size: 8pt; font-weight: 700; line-height: 1; white-space: nowrap; }
+        .ledger-column-heading { font-weight: 700; }
         .ledger-name { font-size: 11pt; font-weight: 700; line-height: 1.15; }
         .ledger-sid { font-size: 9pt; letter-spacing: 0.14em; line-height: 1; }
-        .ledger-blank-instruction { font-size: 7pt; line-height: 1.1; }
-        .ledger-footer { font-size: 7pt; line-height: 1.2; }
         .ledger-box { position: absolute; border: 0.3mm solid #b0b0b0; }
         .ledger-sid-cell { position: absolute; border: 0.3mm solid #b0b0b0; }
         .ledger-qr { position: absolute; }
@@ -101,7 +111,7 @@ defmodule ChathamsWeb.SheetComponents do
           data-rect
           data-kind="text"
           data-slot="sheet_title"
-          style={rect_style(Template.title_slot())}
+          style={text_style(Template.title_slot(), :title, [{:bold, @settings.sheet_title}])}
         >
           {@settings.sheet_title}
         </p>
@@ -111,7 +121,7 @@ defmodule ChathamsWeb.SheetComponents do
           data-rect
           data-kind="text"
           data-slot="sheet_tagline"
-          style={rect_style(Template.tagline_slot())}
+          style={text_style(Template.tagline_slot(), :tagline, [{:regular, @settings.sheet_tagline}])}
         >
           {@settings.sheet_tagline}
         </p>
@@ -122,7 +132,12 @@ defmodule ChathamsWeb.SheetComponents do
           data-rect
           data-kind="text"
           data-slot={slot.slot}
-          style={rect_style(slot)}
+          style={
+            text_style(slot, :instruction, [
+              {:bold, Map.fetch!(@settings, slot.lead)}
+              | Enum.map(slot.body, &{:regular, Map.fetch!(@settings, &1)})
+            ])
+          }
         >
           <span class="ledger-instruction-lead">{Map.fetch!(@settings, slot.lead)}</span>{" "}
           <span>{Enum.map_join(slot.body, " ", &Map.fetch!(@settings, &1))}</span>
@@ -134,7 +149,7 @@ defmodule ChathamsWeb.SheetComponents do
           data-rect
           data-kind="text"
           data-slot={slot.slot}
-          style={rect_style(slot)}
+          style={text_style(slot, :column_heading, [{:bold, Map.fetch!(@settings, slot.slot)}])}
         >
           {Map.fetch!(@settings, slot.slot)}
         </p>
@@ -185,7 +200,11 @@ defmodule ChathamsWeb.SheetComponents do
               data-rect
               data-kind="blank_row_instruction"
               data-row={row_number}
-              style={rect_style(Template.blank_row_instruction(row_number))}
+              style={
+                text_style(Template.blank_row_instruction(row_number), :blank_row_instruction, [
+                  {:regular, @settings.sheet_blank_row_instruction}
+                ])
+              }
             >
               {@settings.sheet_blank_row_instruction}
             </p>
@@ -219,7 +238,7 @@ defmodule ChathamsWeb.SheetComponents do
           data-rect
           data-kind="text"
           data-slot={slot.slot}
-          style={rect_style(slot)}
+          style={text_style(slot, :footer, [{:regular, Map.fetch!(@settings, slot.slot)}])}
         >
           {Map.fetch!(@settings, slot.slot)}
         </p>
@@ -239,6 +258,12 @@ defmodule ChathamsWeb.SheetComponents do
         {"1", x} <- Enum.with_index(String.graphemes(row), 1) do
       {x, y}
     end
+  end
+
+  defp text_style(rect, kind, runs) do
+    {points, line_height} = Map.fetch!(@type_scale, kind)
+    size = TextFit.font_size(runs, rect, points: points, line_height: line_height)
+    "#{rect_style(rect)}; font-size: #{size}pt; line-height: #{line_height}"
   end
 
   defp rect_style(rect) do
