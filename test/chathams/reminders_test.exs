@@ -58,6 +58,62 @@ defmodule Chathams.RemindersTest do
       assert Reminders.list_reminders(staff) == []
       assert Accounts.get_staff!(staff.sid).reminder_streak == 0
     end
+
+    test "returns an error so Oban retries, and a retry sends only the reminders still missing" do
+      first =
+        staff_fixture(%{
+          first_name: "Ada",
+          last_name: "Lovelace",
+          email: "ada@example.com",
+          not_in_directory: false
+        })
+
+      second =
+        staff_fixture(%{
+          first_name: "Grace",
+          last_name: "Hopper",
+          email: "grace@example.com",
+          not_in_directory: false
+        })
+
+      posted_scan(first, "20.00", %{collected_on: ~D[2026-11-01]})
+
+      original = Application.get_env(:chathams, Chathams.Mailer)
+      on_exit(fn -> Application.put_env(:chathams, Chathams.Mailer, original) end)
+
+      today(~D[2026-11-09])
+      assert :ok = perform_job(Worker, %{})
+      assert [%{sent_on: ~D[2026-11-09]}] = Reminders.list_reminders(first)
+
+      assert_email_sent(fn email ->
+        email.to == [{"Ada Lovelace", "ada@example.com"}]
+      end)
+
+      # The second staff member crosses the limit after the first reminder went
+      # out, and delivery now fails for them part way through the run.
+      posted_scan(second, "20.00", %{collected_on: ~D[2026-11-01]})
+
+      Application.put_env(
+        :chathams,
+        Chathams.Mailer,
+        Keyword.put(original || [], :adapter, DeliveryStub)
+      )
+
+      assert {:error, {:delivery_failed, [sid]}} = perform_job(Worker, %{})
+      assert sid == second.sid
+      assert Reminders.list_reminders(second) == []
+      assert length(Reminders.list_reminders(first)) == 1
+
+      Application.put_env(:chathams, Chathams.Mailer, original)
+      assert :ok = perform_job(Worker, %{})
+
+      assert_email_sent(fn email ->
+        email.to == [{"Grace Hopper", "grace@example.com"}]
+      end)
+
+      assert [%{sent_on: ~D[2026-11-09]}] = Reminders.list_reminders(second)
+      assert length(Reminders.list_reminders(first)) == 1
+    end
   end
 
   setup do
@@ -113,6 +169,30 @@ defmodule Chathams.RemindersTest do
       assert :ok = perform_job(Worker, %{})
       assert_no_email_sent()
       assert Repo.aggregate(Reminder, :count) == 1
+    end
+
+    test "schedules the next due run and makes up a run missed while the app was down" do
+      staff = staff_fixture(%{email: "ada@example.com", not_in_directory: false})
+      posted_scan(staff, "20.00", %{collected_on: ~D[2026-11-01]})
+
+      today(~D[2026-11-09])
+      assert :ok = perform_job(Worker, %{})
+      assert Repo.aggregate(Reminder, :count) == 1
+      assert_enqueued(worker: Worker, args: %{"due_on" => "2026-11-16"})
+
+      # The app was down on 2026-11-16, so the daily cron tick never ran. The
+      # job scheduled before the outage runs late, on 2026-11-17.
+      today(~D[2026-11-17])
+      assert :ok = perform_job(Worker, %{"due_on" => "2026-11-16"})
+
+      assert [newest, _older] = Reminders.list_reminders(staff)
+      assert newest.sent_on == ~D[2026-11-16]
+      assert_enqueued(worker: Worker, args: %{"due_on" => "2026-11-23"})
+
+      # A later run for the same missed day sends nothing twice.
+      today(~D[2026-11-18])
+      assert :ok = perform_job(Worker, %{"due_on" => "2026-11-16"})
+      assert Repo.aggregate(Reminder, :count) == 2
     end
 
     test "sends nothing on a day the schedule does not make due" do
