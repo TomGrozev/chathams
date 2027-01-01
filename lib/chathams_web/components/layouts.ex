@@ -68,11 +68,11 @@ defmodule ChathamsWeb.Layouts do
           data-level={@reminder.level}
           role="status"
         >
-          <p id="reminder-text" class="pt-reminder-text">{@reminder.text}</p>
+          <p id="reminder-text" class="pt-reminder-text pt-linebreaks">{@reminder.text}</p>
           <p class="pt-small">
             Balance {balance_text(@reminder.balance)}, reminder limit {money(@reminder.limit)}.
           </p>
-          <p class="pt-small">{@reminder.bank_details}</p>
+          <p class="pt-small pt-linebreaks">{@reminder.bank_details}</p>
           <.link id="reminder-claim-link" navigate={~p"/claims"} class="pt-link">
             Claim a bank transfer
           </.link>

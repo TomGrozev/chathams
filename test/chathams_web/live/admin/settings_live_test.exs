@@ -83,6 +83,24 @@ defmodule ChathamsWeb.Admin.SettingsLiveTest do
       assert Settings.get(:scan_retention_days) == 9999
     end
 
+    test "edits bank details and reminder texts in textareas and keeps line breaks", %{
+      conn: conn
+    } do
+      {:ok, view, _html} = live(conn, @edit_path)
+
+      assert has_element?(view, "textarea#settings-form_bank_details")
+      assert has_element?(view, "textarea#settings-form_reminder_text_normal")
+      assert has_element?(view, "textarea#settings-form_reminder_text_firm")
+
+      view
+      |> form("#settings-form",
+        item_params: %{bank_details: "Bank: Chathams\nAcct: 12-3456"}
+      )
+      |> render_submit()
+
+      assert Settings.get(:bank_details) == "Bank: Chathams\nAcct: 12-3456"
+    end
+
     test "shows the ledger sheet preview on the sheet text settings page", %{conn: conn} do
       {:ok, view, _html} = live(conn, @edit_path)
 

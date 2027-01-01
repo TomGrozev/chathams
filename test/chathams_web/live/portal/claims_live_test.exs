@@ -20,6 +20,21 @@ defmodule ChathamsWeb.Portal.ClaimsLiveTest do
     assert has_element?(view, "#no-claims")
   end
 
+  test "keeps and escapes the line breaks in the bank details", %{conn: conn} do
+    staff = staff_fixture()
+    Settings.ensure_exists!()
+
+    Settings.get()
+    |> Ecto.Changeset.change(bank_details: "Bank: Chathams\nAcct: 12-3456 <script>")
+    |> Chathams.Repo.update!()
+
+    {:ok, view, html} = live(log_in(conn, staff), ~p"/claims")
+
+    assert has_element?(view, "#payment-details p.pt-linebreaks")
+    assert html =~ "Bank: Chathams\nAcct: 12-3456 &lt;script&gt;"
+    refute html =~ "12-3456 <script>"
+  end
+
   test "claims a bank transfer and shows it as pending", %{conn: conn} do
     staff = staff_fixture()
     {:ok, view, _html} = live(log_in(conn, staff), ~p"/claims")

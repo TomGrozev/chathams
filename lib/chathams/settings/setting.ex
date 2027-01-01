@@ -18,10 +18,16 @@ defmodule Chathams.Settings.Setting do
       reminder_interval_weeks: [label: "Reminder interval (weeks)"],
       reminder_weekday: [label: "Reminder weekday (1 = Monday)"],
       reminders_enabled: [label: "Reminders enabled"],
-      reminder_text_normal: [label: "Normal reminder text"],
-      reminder_text_firm: [label: "Firm reminder text"],
+      reminder_text_normal: [
+        label: "Normal reminder text",
+        module: ChathamsWeb.Fields.MultilineText
+      ],
+      reminder_text_firm: [
+        label: "Firm reminder text",
+        module: ChathamsWeb.Fields.MultilineText
+      ],
       reminders_before_firm: [label: "Reminders in a row before the firm text"],
-      bank_details: [label: "Bank details"],
+      bank_details: [label: "Bank details", module: ChathamsWeb.Fields.MultilineText],
       email_sender: [label: "Email sender address"],
       sheet_title: [label: "Ledger sheet title"],
       sheet_tagline: [label: "Ledger sheet tagline"],
