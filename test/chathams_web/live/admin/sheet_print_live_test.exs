@@ -64,6 +64,21 @@ defmodule ChathamsWeb.Admin.SheetPrintLiveTest do
     end
   end
 
+  test "pressing Enter in the extra blank sheets field keeps the count", %{conn: conn} do
+    AccountsFixtures.staff_fixture()
+    {:ok, view, _html} = live(conn, @print_path)
+
+    change_extra(view, "3")
+
+    html =
+      view
+      |> form("#sheet-print-form", print: %{extra_blank_sheets: "3"})
+      |> render_submit()
+
+    assert page_count(html) == 4
+    assert has_element?(view, ~S|#print_extra_blank_sheets[value="3"]|)
+  end
+
   test "a Print click that arrives with a refused count does not print", %{conn: conn} do
     {:ok, view, _html} = live(conn, @print_path)
 

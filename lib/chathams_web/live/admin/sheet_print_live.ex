@@ -75,7 +75,12 @@ defmodule ChathamsWeb.Admin.SheetPrintLive do
           </:actions>
         </.header>
 
-        <.form for={@form} id="sheet-print-form" phx-change="change-extra">
+        <.form
+          for={@form}
+          id="sheet-print-form"
+          phx-change="change-extra"
+          phx-submit="change-extra"
+        >
           <.input
             field={@form[:extra_blank_sheets]}
             type="number"
