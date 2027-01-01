@@ -15,7 +15,8 @@
     "lib/chathams/scan/render.ex",
     "lib/chathams_web/components/sheet_components.ex",
     "lib/chathams_web/live/admin/products_live.ex",
-    "lib/chathams_web/live/admin/scan_live.ex"
+    "lib/chathams_web/live/admin/scan_live.ex",
+    "lib/chathams_web/live/admin/staff_csv_live.ex"
   ],
   include_mix_tasks: false,
   include_scripts: false,

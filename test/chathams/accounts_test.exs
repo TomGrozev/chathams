@@ -286,6 +286,15 @@ defmodule Chathams.AccountsTest do
   end
 
   describe "import_staff_csv/1" do
+    test "reads an Excel UTF-8 file and headers with spaces" do
+      csv = "\uFEFFsid, first_name, last_name, email\r\nABC1234,Zoë,Lovelace,zoe@example.com\r\n"
+
+      assert {:ok, [staff]} = Accounts.import_staff_csv(csv)
+      assert staff.sid == "ABC1234"
+      assert staff.first_name == "Zoë"
+      assert staff.email == "zoe@example.com"
+    end
+
     test "imports every valid row and stores the sids in capitals" do
       csv = """
       sid,first_name,last_name,email
@@ -338,6 +347,55 @@ defmodule Chathams.AccountsTest do
       assert errors_on(changeset)[:sid] == ["has already been taken"]
       assert length(Accounts.list_staff()) == 1
       assert Accounts.get_staff!(staff.sid).first_name == "some first_name"
+    end
+
+    test "returns an error for an empty or header-only file" do
+      assert {:error, :empty} = Accounts.import_staff_csv("")
+      assert {:error, :empty} = Accounts.import_staff_csv("sid,first_name,last_name,email\n")
+      assert Accounts.list_staff() == []
+    end
+
+    test "lists every failed row with its line number and reason" do
+      csv = """
+      sid,first_name,last_name,email
+      bad,Ada,Lovelace,ada@example.com
+      TST0002,Alan,Turing,alan@example.com
+      TST0003,,Turing,alan@example.com
+      """
+
+      assert {:error, [{2, sid_changeset}, {4, name_changeset}]} =
+               Accounts.import_staff_csv(csv)
+
+      assert errors_on(sid_changeset)[:sid]
+      assert errors_on(name_changeset)[:first_name] == ["can't be blank"]
+      assert Accounts.list_staff() == []
+    end
+
+    test "lists every row that repeats an existing sid" do
+      staff_fixture(%{sid: "TST0002"})
+      staff_fixture(%{sid: "TST0003"})
+
+      csv = """
+      sid,first_name,last_name,email
+      TST0002,Ada,Lovelace,ada@example.com
+      TST0003,Alan,Turing,alan@example.com
+      """
+
+      assert {:error, [{2, first}, {3, second}]} = Accounts.import_staff_csv(csv)
+      assert errors_on(first)[:sid] == ["has already been taken"]
+      assert errors_on(second)[:sid] == ["has already been taken"]
+      assert length(Accounts.list_staff()) == 2
+    end
+
+    test "rejects missing headers, malformed CSV and non-UTF-8 content" do
+      assert {:error, :missing_headers} =
+               Accounts.import_staff_csv("sid,first_name,last_name\nABC1234,Ada,Lovelace\n")
+
+      assert {:error, :malformed_csv} =
+               Accounts.import_staff_csv("sid,first_name,last_name,email\n\"ABC1234,Ada\n")
+
+      assert {:error, :invalid_encoding} = Accounts.import_staff_csv(<<0xFF, 0xFE>>)
+      assert Accounts.list_staff() == []
     end
   end
 

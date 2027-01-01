@@ -64,6 +64,7 @@ defmodule ChathamsWeb.Router do
     get "/reports/:report/csv", ChathamsWeb.Admin.ReportsController, :download
     live "/statements/:sid", ChathamsWeb.Admin.StatementLive, :show
     live "/directory", ChathamsWeb.Admin.DirectoryLive, :index
+    live "/staff-csv", ChathamsWeb.Admin.StaffCsvLive, :index
     admin_page("/staff", ChathamsWeb.Admin.StaffLive)
     admin_page("/settings/chathams", ChathamsWeb.Admin.SettingsLive)
     live "/sheets/print", ChathamsWeb.Admin.SheetPrintLive, :index
