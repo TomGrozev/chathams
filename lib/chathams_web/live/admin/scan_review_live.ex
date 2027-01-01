@@ -129,6 +129,7 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
         flag: flag,
         group_left: flag && group_left(assigns.work, flag.kind),
         match: dup_match,
+        missed_amount_ref: missed_amount_ref(current, assigns.pages),
         threshold: Settings.get(:review_threshold),
         reasons: PostingRules.exclusion_options(),
         compare_ref: compare_ref(assigns.work, assigns.page_number),
@@ -186,9 +187,7 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
       />
       <div :if={@scan.posted_at} id="posted-banner" class="rv-banner">
         <b>Scan posted by {person(@scan.posted_by)} on {long_time(@scan.posted_at)}.</b>
-        {if @will_post.excluded_pages == [],
-          do: "This scan is now read only.",
-          else: "This scan is now read only, except for open work on its excluded pages."}
+        {posted_banner_text(@scan, @pages, @flags)}
       </div>
 
       <div class="grid items-stretch gap-4 lg:grid-cols-[minmax(0,1fr)_20rem]">
@@ -357,13 +356,7 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
                     {n}
                   </span>
                 </button>
-                <div :if={blank_row?(row, boxes)} class="rv-grid" aria-hidden="true">
-                  <span
-                    :for={n <- 1..(@price_count + @cash_count)}
-                    class={["rv-box is-blank", n == @price_count + 1 && "is-cash-start"]}
-                  ></span>
-                </div>
-                <div :if={!blank_row?(row, boxes)} class="rv-grid">
+                <div class="rv-grid">
                   <button
                     :for={{ref, label, box} <- cells(row, boxes)}
                     type="button"
@@ -403,6 +396,8 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
               owners={@owners}
               owner_query={@owner_query}
               owners_replaced?={@owners_replaced?}
+              missed_amount_ref={@missed_amount_ref}
+              staff_form={@staff_form}
               flag={@flag}
               number={@numbers[@ref]}
               group_left={@group_left}
@@ -632,6 +627,12 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
   attr :owners, :list
   attr :owner_query, :string
   attr :owners_replaced?, :boolean, doc: "whether Enter just replaced the owners on screen"
+
+  attr :missed_amount_ref, :string,
+    default: nil,
+    doc: "the box to open from a row without amounts"
+
+  attr :staff_form, Phoenix.HTML.Form, doc: "the staff details typed for the open row"
   attr :flag, :any
   attr :number, :integer
   attr :group_left, :integer
@@ -758,7 +759,20 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
     <p id="row-owner" class="rv-card-text">
       {row_name(@row)}, <span class="font-mono">{@row.staff_sid || @row.sid}</span>
     </p>
-    <div :if={@open?} class="space-y-3">
+    <p :if={@missed_amount_ref} id="row-without-amounts" class="rv-card-text">
+      This row has no amounts, so there is no staff member to match.
+    </p>
+    <button
+      :if={@open? and @missed_amount_ref}
+      id="enter-missed-amount"
+      type="button"
+      class="rv-btn rv-press"
+      phx-click="select"
+      phx-value-ref={@missed_amount_ref}
+    >
+      Enter a missed amount
+    </button>
+    <div :if={@open? and is_nil(@missed_amount_ref)} class="space-y-3">
       <.form
         for={%{}}
         id="owner-search"
@@ -798,16 +812,20 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
           </button>
         </li>
       </ul>
-      <.form for={%{}} id="create-staff" phx-submit="create_staff" class="space-y-1">
-        <p class="rv-label">Create staff (not in Directory)</p>
-        <input name="first_name" placeholder="First name" class="input input-sm w-full" required />
-        <input name="last_name" placeholder="Last name" class="input input-sm w-full" required />
-        <input
-          name="sid"
-          placeholder="sid"
-          class="input input-sm w-full font-mono"
-          value={sid_guess(@row)}
-        />
+      <.form
+        for={@staff_form}
+        id="create-staff"
+        phx-change="draft_staff"
+        phx-submit="create_staff"
+        class="space-y-2"
+        aria-labelledby="create-staff-title"
+        novalidate
+      >
+        <p id="create-staff-title" class="rv-label">Create staff (not in Directory)</p>
+        <input type="hidden" name="ref" value={@ref} />
+        <.staff_field field={@staff_form[:first_name]} label="First name" />
+        <.staff_field field={@staff_form[:last_name]} label="Last name" />
+        <.staff_field field={@staff_form[:sid]} label="Sid" class="font-mono" />
         <button type="submit" class="rv-btn rv-press">Create staff</button>
       </.form>
     </div>
@@ -856,6 +874,32 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
     >
       Exclude page…
     </button>
+    """
+  end
+
+  attr :field, Phoenix.HTML.FormField, required: true
+  attr :label, :string, required: true
+  attr :class, :string, default: nil
+
+  defp staff_field(assigns) do
+    ~H"""
+    <div>
+      <label for={@field.id} class="rv-label">{@label}</label>
+      <input
+        id={@field.id}
+        name={@field.name}
+        value={@field.value}
+        class={["input input-sm w-full", @class, @field.errors != [] && "input-error"]}
+        autocomplete="off"
+        phx-debounce="200"
+        required
+        aria-invalid={@field.errors != [] && "true"}
+        aria-describedby={@field.errors != [] && "#{@field.id}-error"}
+      />
+      <p :if={@field.errors != []} id={"#{@field.id}-error"} class="text-sm text-error">
+        <span :for={error <- @field.errors} class="block">{translate_error(error)}</span>
+      </p>
+    </div>
     """
   end
 
@@ -949,7 +993,8 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
   # A reconnect replays the form that was open before it, and a second Enter or
   # click can arrive after the first moved on. All name an item no longer open.
   def handle_event(event, %{"ref" => ref}, %{assigns: %{ref: open_ref}} = socket)
-      when event in ["draft", "commit", "mark", "pick_owner"] and ref != open_ref,
+      when event in ["draft", "commit", "mark", "pick_owner", "draft_staff", "create_staff"] and
+             ref != open_ref,
       do: {:noreply, socket}
 
   def handle_event("draft", %{"amount" => amount}, socket),
@@ -1014,14 +1059,32 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
     end
   end
 
-  def handle_event("create_staff", params, socket) do
-    {:row, _page, row} = Map.fetch!(socket.assigns.index, socket.assigns.ref)
+  def handle_event("draft_staff", params, socket) do
+    edited = List.last(params["_target"] || [])
+
+    errors =
+      Enum.reject(socket.assigns.staff_form.errors, fn {field, _} ->
+        Atom.to_string(field) == edited
+      end)
+
+    {:noreply, assign(socket, staff_form: staff_form(params, errors))}
+  end
+
+  def handle_event("create_staff", %{"ref" => ref} = params, socket) do
+    {:row, _page, row} = Map.fetch!(socket.assigns.index, ref)
 
     attrs =
-      Map.take(params, ~w(first_name last_name sid))
+      params
+      |> Map.take(~w(first_name last_name sid))
       |> Map.new(fn {k, v} -> {String.to_existing_atom(k), v} end)
 
-    decided(socket, Ledger.create_staff_for_row(socket.assigns.scan, row, attrs))
+    case Ledger.create_staff_for_row(socket.assigns.scan, row, attrs) do
+      {:error, %Ecto.Changeset{errors: errors}} ->
+        {:noreply, staff_rejected(socket, params, errors)}
+
+      result ->
+        decided(socket, result)
+    end
   end
 
   def handle_event("open_exclude", %{"page" => page_id}, socket) do
@@ -1222,14 +1285,15 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
         amount_error: nil,
         owner_query: "",
         owners: [],
-        owners_replaced?: false
+        owners_replaced?: false,
+        staff_form: staff_form_for(current)
       )
 
     socket = if current, do: assign(socket, page_number: page_of(current).number), else: socket
     socket = if match?({:row, _, _}, current), do: search_for_row(socket, current), else: socket
 
     if current && ref && editable?(socket.assigns.scan, current),
-      do: push_event(socket, "review:focus", %{id: focus_id(current, ref)}),
+      do: push_event(socket, "review:focus", %{id: focus_id(current, ref, socket.assigns.pages)}),
       else: socket
   end
 
@@ -1244,6 +1308,32 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
       owners_replaced?: false
     )
   end
+
+  defp staff_form_for({:row, _page, row}), do: staff_form(%{"sid" => sid_guess(row)}, [])
+  defp staff_form_for(_current), do: staff_form(%{}, [])
+
+  defp staff_form(params, errors) do
+    params
+    |> Map.take(~w(first_name last_name sid))
+    |> to_form(id: "create-staff", errors: errors)
+  end
+
+  defp staff_rejected(socket, params, errors) do
+    form = staff_form(params, Enum.map(errors, &staff_error/1))
+    first = Enum.find([:first_name, :last_name, :sid], &(form[&1].errors != []))
+
+    socket
+    |> assign(staff_form: form)
+    |> push_event("review:focus", %{id: form[first].id})
+  end
+
+  defp staff_error({:sid, {message, opts}}) do
+    if opts[:constraint] == :unique,
+      do: {:sid, {"A staff member already has this sid.", []}},
+      else: {:sid, {message, opts}}
+  end
+
+  defp staff_error(error), do: error
 
   defp decided(socket, {:ok, _record}),
     do: {:noreply, socket |> clear_flash() |> load() |> advance()}
@@ -1311,9 +1401,6 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
           acc = Map.put(acc, "r-#{row.id}", {:row, page, row})
 
           Enum.reduce(cells(row, boxes), acc, fn
-            {_ref, _label, :blank_row}, acc ->
-              acc
-
             {ref, _label, {:empty, kind, number}}, acc ->
               Map.put(acc, ref, {:empty, page, row, kind, number})
 
@@ -1332,10 +1419,6 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
       _flag, acc ->
         acc
     end)
-  end
-
-  defp cells(%{kind: "blank"} = row, []) do
-    [{"blank-#{row.id}", "Blank row", :blank_row}]
   end
 
   defp cells(row, boxes) do
@@ -1372,18 +1455,9 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
       {nil, _key} -> nil
       {_, "ArrowLeft"} -> Enum.at(Enum.at(grid, row_i), max(col_i - 1, 0))
       {_, "ArrowRight"} -> Enum.at(Enum.at(grid, row_i), col_i + 1)
-      {_, "ArrowUp"} -> vertical(grid, row_i - 1, col_i, -1)
-      {_, "ArrowDown"} -> vertical(grid, row_i + 1, col_i, 1)
-    end
-  end
-
-  defp vertical(_grid, row_i, _col_i, _step) when row_i < 0, do: nil
-
-  defp vertical(grid, row_i, col_i, step) do
-    case Enum.at(grid, row_i) do
-      nil -> nil
-      [_single] -> vertical(grid, row_i + step, col_i, step)
-      cells -> Enum.at(cells, min(col_i, length(cells) - 1))
+      {0, "ArrowUp"} -> nil
+      {_, "ArrowUp"} -> grid |> Enum.at(row_i - 1) |> Enum.at(col_i)
+      {_, "ArrowDown"} -> grid |> Enum.at(row_i + 1, []) |> Enum.at(col_i)
     end
   end
 
@@ -1402,10 +1476,26 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
   defp page_of({:duplicate, flag}), do: flag.page
   defp page_of({:page, page}), do: page
 
-  defp focus_id({:box, _, _, _}, ref), do: "amount-#{ref}"
-  defp focus_id({:empty, _, _, _, _}, ref), do: "amount-#{ref}"
-  defp focus_id({:row, _, _}, _ref), do: "owner-query"
-  defp focus_id(_current, _ref), do: "flag-card"
+  # A row without amounts needs no owner, so the way on is to one of its boxes.
+  defp missed_amount_ref({:row, page, row}, pages) do
+    %{rows: rows} = Enum.find(pages, &(&1.page.id == page.id))
+    %{boxes: boxes} = Enum.find(rows, &(&1.row.id == row.id))
+
+    if Enum.all?(boxes, &(&1.review_state == "empty")) do
+      [{ref, _label, _box} | _] = cells(row, boxes)
+      ref
+    end
+  end
+
+  defp missed_amount_ref(_current, _pages), do: nil
+
+  defp focus_id({:box, _, _, _}, ref, _pages), do: "amount-#{ref}"
+  defp focus_id({:empty, _, _, _, _}, ref, _pages), do: "amount-#{ref}"
+
+  defp focus_id({:row, _, _} = current, _ref, pages),
+    do: if(missed_amount_ref(current, pages), do: "enter-missed-amount", else: "owner-query")
+
+  defp focus_id(_current, _ref, _pages), do: "flag-card"
 
   defp draft_for({:box, _, _, box}), do: amount_string(base_amount(box))
   defp draft_for(_current), do: ""
@@ -1680,6 +1770,30 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
   defp still_excluded_text(page, left) do
     "Page #{page.number} is still excluded. Left to settle: " <>
       Enum.map_join(left, "; ", &flag_label/1) <> "."
+  end
+
+  defp posted_banner_text(scan, pages, flags) do
+    case for %{page: page} <- pages, settling_page?(scan, page), do: page do
+      [] ->
+        "This scan is now read only."
+
+      settling ->
+        Enum.join(
+          ["Its included pages are read only." | Enum.map(settling, &settling_text(&1, flags))],
+          " "
+        )
+    end
+  end
+
+  defp settling_text(page, flags) do
+    case length(page_flags(flags, page)) do
+      0 ->
+        "Page #{page.number} is excluded, with nothing left to settle."
+
+      n ->
+        items = plural(n, "item", "items")
+        "Page #{page.number} is excluded, with #{items} to settle before you can include it."
+    end
   end
 
   defp empty_text(true, _settling?, _to_settle),

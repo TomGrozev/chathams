@@ -394,6 +394,165 @@ defmodule ChathamsWeb.Admin.ScanReviewLiveTest do
     assert has_element?(view, "#duplicate-compare-overlay-#{duplicate.id}", "3 of 3 sample boxes")
   end
 
+  test "a missed amount on a blank row is entered and matched to its owner", %{
+    conn: conn,
+    staff: staff
+  } do
+    newcomer = staff_fixture()
+    boxes = [box(:price_box, 1, "5.00")]
+    scan = ingested([page(1, [row(1, staff.sid, boxes), blank_row(2), row(3, staff.sid, [])])])
+    [%{rows: [_printed, %{row: blank}, _unused]}] = Ledger.list_review_pages(scan)
+
+    {:ok, view, _html} = live(conn, "/admin/scans/#{scan.id}/review")
+    assert has_element?(view, "#row-ref-r-#{blank.id}", "Blank row")
+
+    view |> element("#box-e-#{blank.id}-price_box-3") |> render_click()
+    assert has_element?(view, "#card-title", "Page 1, row 2, price box 3")
+
+    view |> form("#amount-form", %{amount: "2.50"}) |> render_submit()
+    assert Decimal.equal?(Ledger.will_post(scan).purchase_total, "7.50")
+
+    # The amount needs an owner now, so the row is the next item and blocks Post.
+    assert has_element?(view, "#card-title", "Page 1, row 2")
+    assert has_element?(view, "#post-scan[disabled]")
+
+    view |> form("#owner-search", %{query: newcomer.sid}) |> render_change()
+    view |> element("#owners button", newcomer.sid) |> render_click()
+    assert row_owner(scan, blank.id) == newcomer.sid
+    refute has_element?(view, "#post-scan[disabled]")
+  end
+
+  test "a row without amounts leads to its boxes instead of an owner", %{conn: conn, staff: staff} do
+    boxes = [box(:price_box, 1, "5.00")]
+    scan = ingested([page(1, [row(1, staff.sid, boxes), blank_row(2), row(3, staff.sid, [])])])
+    [%{rows: [%{boxes: [filled]}, %{row: blank}, _unused]}] = Ledger.list_review_pages(scan)
+
+    {:ok, view, _html} = live(conn, "/admin/scans/#{scan.id}/review")
+    view |> element("#row-ref-r-#{blank.id}") |> render_click()
+    refute has_element?(view, "#owner-search")
+    refute has_element?(view, "#create-staff")
+
+    view |> element("#enter-missed-amount") |> render_click()
+    assert has_element?(view, "#card-title", "Page 1, row 2, price box 1")
+
+    view |> element("#box-p-#{filled.id}") |> render_keydown(%{"key" => "ArrowDown"})
+    assert has_element?(view, "#card-title", "Page 1, row 2, price box 1")
+  end
+
+  test "a blank row of a posted scan is read only", %{conn: conn, staff: staff} do
+    boxes = [box(:price_box, 1, "5.00")]
+    scan = ingested([page(1, [row(1, staff.sid, boxes), blank_row(2)])])
+    {:ok, posted} = Ledger.post_scan(scan)
+    [%{rows: [_printed, %{row: blank}]}] = Ledger.list_review_pages(posted)
+
+    {:ok, view, _html} = live(conn, "/admin/scans/#{posted.id}/review")
+    view |> element("#row-ref-r-#{blank.id}") |> render_click()
+    refute has_element?(view, "#enter-missed-amount")
+
+    view |> element("#box-e-#{blank.id}-price_box-1") |> render_click()
+    assert has_element?(view, "#card-title", "Page 1, row 2, price box 1")
+    refute has_element?(view, "#amount-form")
+  end
+
+  test "create staff shows each error beside its field and keeps what was typed", %{
+    conn: conn,
+    staff: staff
+  } do
+    {scan, row} = scan_with_unmatched_row()
+    {:ok, view, _html} = live(conn, "/admin/scans/#{scan.id}/review")
+
+    view
+    |> form("#create-staff", %{first_name: "Ana", last_name: "Reyes", sid: staff.sid})
+    |> render_submit()
+
+    assert has_element?(view, "#create-staff_sid-error", "A staff member already has this sid.")
+    assert has_element?(view, "#create-staff_sid[aria-invalid=true][value=#{staff.sid}]")
+    assert has_element?(view, "#create-staff_sid[aria-describedby=create-staff_sid-error]")
+    assert has_element?(view, "#create-staff_first_name[value=Ana]")
+    assert has_element?(view, "label[for=create-staff_first_name]", "First name")
+
+    view
+    |> form("#create-staff", %{first_name: " ", last_name: "Reyes", sid: "AB1"})
+    |> render_submit()
+
+    assert has_element?(view, "#create-staff_first_name-error", "can't be blank")
+    assert has_element?(view, "#create-staff_sid-error", "should be 7 character(s)")
+    refute has_element?(view, "#create-staff_last_name-error")
+    assert row_owner(scan, row.id) == nil
+
+    view
+    |> form("#create-staff", %{first_name: "Ana", last_name: "Reyes", sid: "anreye1"})
+    |> render_submit()
+
+    assert row_owner(scan, row.id) == "ANREYE1"
+  end
+
+  test "typed staff details outlast an owner search but never reach another row", %{conn: conn} do
+    {scan, row} = scan_with_unmatched_row()
+    {:ok, view, _html} = live(conn, "/admin/scans/#{scan.id}/review")
+
+    view |> form("#create-staff", %{first_name: "Ana"}) |> render_change()
+    view |> form("#owner-search", %{query: "nobody"}) |> render_change()
+    assert has_element?(view, "#create-staff_first_name[value=Ana]")
+
+    # A second click on Create staff arrives after the first moved on.
+    late = %{"ref" => "r-0", "first_name" => "Bo", "last_name" => "Li", "sid" => "BOLIIII"}
+    render_change(view, "draft_staff", late)
+    render_submit(view, "create_staff", late)
+    assert has_element?(view, "#create-staff_first_name[value=Ana]")
+    assert row_owner(scan, row.id) == nil
+  end
+
+  test "the posted banner names an excluded page only while it can still change", %{
+    conn: conn,
+    staff: staff
+  } do
+    filled = page(1, [row(1, staff.sid, [box(:price_box, 1, "5.00")])])
+    unread = %{page(2, []) | status: :missing_markers}
+    scan = ingested([filled, unread])
+    [_first, %{page: page}] = Ledger.list_review_pages(scan)
+    {:ok, _page} = Ledger.exclude_page(scan, page, :unreadable)
+    {:ok, posted} = Ledger.post_scan(scan)
+
+    {:ok, view, _html} = live(conn, "/admin/scans/#{posted.id}/review")
+    assert has_element?(view, "#posted-banner", "This scan is now read only.")
+    refute has_element?(view, "#posted-banner", "excluded")
+
+    {posted, _page} = posted_with_open_excluded_page(staff)
+    {:ok, view, _html} = live(conn, "/admin/scans/#{posted.id}/review")
+    assert has_element?(view, "#posted-banner", "Its included pages are read only.")
+
+    assert has_element?(
+             view,
+             "#posted-banner",
+             "Page 2 is excluded, with 2 items to settle before you can include it."
+           )
+  end
+
+  test "the posted banner says when an excluded page has nothing to settle", %{
+    conn: conn,
+    staff: staff
+  } do
+    boxes = [box(:price_box, 1, "5.00")]
+    {:ok, posted} = [page(1, [row(1, staff.sid, boxes)])] |> ingested() |> Ledger.post_scan()
+    [%{page: page}] = Ledger.list_review_pages(posted)
+    {:ok, _excluded} = Ledger.exclude_page(posted, page, :blank_page)
+
+    {:ok, view, _html} = live(conn, "/admin/scans/#{posted.id}/review")
+
+    assert has_element?(
+             view,
+             "#posted-banner",
+             "Page 1 is excluded, with nothing left to settle."
+           )
+  end
+
+  defp scan_with_unmatched_row do
+    scan = ingested([page(1, [row(1, "NEW0001", [box(:price_box, 1, "1.50")])])])
+    [%{rows: [%{row: row}]}] = Ledger.list_review_pages(scan)
+    {scan, row}
+  end
+
   defp row_owner(scan, row_id) do
     Enum.find_value(Ledger.list_review_pages(scan), fn %{rows: rows} ->
       Enum.find_value(rows, fn %{row: row} -> row.id == row_id && row.staff_sid end)
@@ -473,6 +632,17 @@ defmodule ChathamsWeb.Admin.ScanReviewLiveTest do
       sid_source: :qr_code,
       cells: [],
       boxes: boxes
+    }
+  end
+
+  defp blank_row(number) do
+    %RowRead{
+      number: number,
+      kind: :blank,
+      sid: "???????",
+      sid_source: :sid_cells,
+      cells: [],
+      boxes: []
     }
   end
 

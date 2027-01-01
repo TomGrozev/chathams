@@ -272,8 +272,6 @@
     content: ""; position: absolute; top: -4px; bottom: -4px; left: -11px;
     border-left: 1.5px dotted var(--rv-form); pointer-events: none;
   }
-  .rv-box.is-blank { cursor: default; }
-  .rv-box.is-blank:hover { background: transparent; }
   .rv-box.is-flagged { background: var(--rv-flag-bg); border: 1.5px dashed var(--rv-flag-line); }
   .rv-box.is-doubtful { background: var(--rv-bad-bg); border: 1.5px dashed var(--rv-bad-line); }
   .rv-box.is-unreadable { background: var(--rv-unread-bg); border: 1.5px dashed var(--rv-unread-line); color: var(--rv-unread); }
