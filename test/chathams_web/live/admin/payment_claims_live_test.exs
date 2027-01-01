@@ -115,9 +115,9 @@ defmodule ChathamsWeb.Admin.PaymentClaimsLiveTest do
     assert payment.received_on == ~D[2026-11-05]
   end
 
-  test "records the hand payment when the method is cash and offers no claim", %{conn: conn} do
+  test "offers the claim for a cash hand payment too", %{conn: conn} do
     staff = staff_fixture()
-    claim_fixture(staff)
+    claim = claim_fixture(staff)
 
     {:ok, view, _html} = live(conn, "/admin/payments/new")
 
@@ -127,7 +127,7 @@ defmodule ChathamsWeb.Admin.PaymentClaimsLiveTest do
     )
     |> render_change()
 
-    refute has_element?(view, "#claim-offer")
+    assert has_element?(view, "#claim-offer-#{claim.id}")
   end
 
   test "refuses a zero hand payment even when the form carries a claim link", %{conn: conn} do
