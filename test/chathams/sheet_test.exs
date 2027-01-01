@@ -35,6 +35,31 @@ defmodule Chathams.SheetTest do
     assert List.first(second).staff.sid == "HAL01"
   end
 
+  test "orders staff without regard to case or accents" do
+    staff = [
+      staff("ZUL01", "Zed", "Zulu"),
+      staff("OST01", "Ole", "Østergaard"),
+      staff("DES01", "Ana", "de Silva"),
+      staff("ELA01", "Zoe", "Élan"),
+      staff("ELA02", "Émile", "Elan"),
+      staff("EVE01", "Eve", "Evans"),
+      staff("DAV01", "Dee", "Davis")
+    ]
+
+    assert printed_sids(staff) == ~w(DAV01 DES01 ELA02 ELA01 EVE01 OST01 ZUL01)
+  end
+
+  test "orders staff with equal names by sid, whatever order they arrive in" do
+    staff = [
+      staff("SAM03", "Sam", "Lee"),
+      staff("SAM01", "sam", "LEE"),
+      staff("SAM02", "Sám", "Lee")
+    ]
+
+    assert printed_sids(staff) == ~w(SAM01 SAM02 SAM03)
+    assert printed_sids(Enum.reverse(staff)) == ~w(SAM01 SAM02 SAM03)
+  end
+
   test "fills the last staff page with blank rows" do
     staff = [staff("ONE01", "One", "Person"), staff("TWO01", "Two", "Person")]
 
@@ -69,6 +94,10 @@ defmodule Chathams.SheetTest do
   test "prints only blank sheets when there are no staff" do
     assert Sheet.pages([], extra_blank_sheets: 2) |> length() == 2
     assert Sheet.pages([]) == []
+  end
+
+  defp printed_sids(staff) do
+    for %{kind: :staff, staff: staff} <- staff |> Sheet.pages() |> List.flatten(), do: staff.sid
   end
 
   defp staff(sid, first_name, last_name, deactivated_at \\ nil) do
