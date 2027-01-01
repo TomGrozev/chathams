@@ -206,6 +206,9 @@ defmodule Chathams.Accounts do
   end
 
   defp link_imported(staff, attrs, summary) do
+    # The Directory often has no mail attribute; keep the email the admin typed.
+    attrs = if attrs.email in [nil, ""], do: Map.delete(attrs, :email), else: attrs
+
     case update_staff(staff, attrs) do
       {:ok, staff} -> %{summary | linked: summary.linked ++ [staff]}
       {:error, changeset} -> %{summary | errors: summary.errors ++ [{attrs.sid, changeset}]}

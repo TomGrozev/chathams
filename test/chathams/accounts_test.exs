@@ -271,6 +271,18 @@ defmodule Chathams.AccountsTest do
       refute linked.not_in_directory
       assert Repo.aggregate(Staff, :count) == 1
     end
+
+    test "linking an entry with no email keeps the typed email" do
+      staff = staff_fixture(%{sid: "NOE1234", email: "typed@example.com"})
+      assert staff.not_in_directory
+
+      entry = entry_fixture(%{sid: "NOE1234", email: nil})
+
+      summary = Accounts.import_directory_staff([entry])
+
+      assert [linked] = summary.linked
+      assert linked.email == "typed@example.com"
+    end
   end
 
   describe "import_staff_csv/1" do
