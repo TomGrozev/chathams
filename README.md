@@ -47,6 +47,24 @@ docker run --rm -e DATABASE_URL=ecto://user:pass@host/chathams \
   ghcr.io/tomgrozev/chathams:latest /app/bin/migrate
 ```
 
+### First admin
+
+A release has no `mix`, so create the first admin through the release task.
+It reads the email address and password from the environment; the password
+never appears in the command line or the log:
+
+```
+docker run --rm \
+  -e DATABASE_URL=ecto://user:pass@host/chathams \
+  -e ADMIN_EMAIL=admin@example.com \
+  -e ADMIN_PASSWORD='...' \
+  ghcr.io/tomgrozev/chathams:latest /app/bin/chathams eval 'Chathams.Release.create_admin()'
+```
+
+The password must satisfy Blank's password rules (12 to 72 characters, with an
+upper case letter, a lower case letter and a digit or punctuation mark). The
+new user holds the `admin` role and signs in with email and password.
+
 Secrets belong in the host's environment or secret store, never in the image.
 The full contract lives in `config/runtime.exs`; the non-obvious parts are:
 

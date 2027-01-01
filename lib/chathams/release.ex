@@ -5,6 +5,9 @@ defmodule Chathams.Release do
 
   require Logger
 
+  alias Blank.Accounts
+  alias Blank.Audit.AuditLog
+
   @app :chathams
 
   @doc """
@@ -62,6 +65,40 @@ defmodule Chathams.Release do
     :ok
   end
 
+  @doc """
+  Creates an admin who signs in with an email address and password.
+
+  Reads `ADMIN_EMAIL` and `ADMIN_PASSWORD` from the environment so the
+  password never appears on the command line or in the log.
+  """
+  @spec create_admin() :: :ok
+  def create_admin do
+    load_app()
+    email = required_env("ADMIN_EMAIL")
+    password = required_env("ADMIN_PASSWORD")
+
+    for repo <- repos() do
+      {:ok, _, _} = Ecto.Migrator.with_repo(repo, &register_admin(&1, email, password))
+    end
+
+    :ok
+  end
+
+  defp register_admin(repo, email, password) do
+    with {:ok, user} <- Accounts.register_user(%{email: email, password: password}, repo: repo),
+         {:ok, _user} <-
+           Accounts.update_roles(user, [:admin],
+             source: "release",
+             audit_context: AuditLog.system()
+           ) do
+      Logger.info("created admin #{email}")
+      :ok
+    else
+      {:error, %Ecto.Changeset{} = changeset} ->
+        raise "could not create admin #{email}: #{inspect(changeset.errors)}"
+    end
+  end
+
   defp repos do
     Application.fetch_env!(@app, :ecto_repos)
   end
@@ -70,5 +107,18 @@ defmodule Chathams.Release do
     # Many platforms require SSL when connecting to the database
     Application.ensure_all_started(:ssl)
     Application.ensure_loaded(@app)
+  end
+
+  defp required_env(name) do
+    case System.get_env(name) do
+      value when value in [nil, ""] ->
+        raise """
+        environment variable #{name} is missing.
+        See README.md, section "Deploy", for the first-admin command.
+        """
+
+      value ->
+        value
+    end
   end
 end
