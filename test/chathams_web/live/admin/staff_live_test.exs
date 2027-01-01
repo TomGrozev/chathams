@@ -33,6 +33,24 @@ defmodule ChathamsWeb.Admin.StaffLiveTest do
 
       assert has_element?(view, "input[name='item_params[first_name]'][value='Bravo']")
     end
+
+    test "shows the deactivation date only for a deactivated staff member", %{conn: conn} do
+      {:ok, conn, _user} = log_in_admin(conn)
+      active = staff_fixture(%{sid: "ACT0002"})
+      inactive = staff_fixture(%{sid: "DEA0001", deactivated_at: ~U[2026-12-01 02:00:00Z]})
+
+      {:ok, view, _html} = live(conn, "/admin/staff")
+      html = render_async(view)
+
+      rows =
+        html
+        |> LazyHTML.from_fragment()
+        |> LazyHTML.query("tbody tr")
+        |> Enum.map(&LazyHTML.text/1)
+
+      assert Enum.find(rows, &(&1 =~ inactive.sid)) =~ "2026-12-01"
+      refute Enum.find(rows, &(&1 =~ active.sid)) =~ ~r/\d{4}-\d{2}-\d{2}/
+    end
   end
 
   defp log_in_admin(conn) do
