@@ -59,6 +59,20 @@ defmodule ChathamsWeb.SheetComponentsTest do
     assert html =~ settings.sheet_portal_address
   end
 
+  test "the app serves every font the sheet prints with" do
+    html = render_sheet([page_of([staff("ABC1234", "Ada", "Lovelace")])], Settings.default())
+    urls = ~r/url\("([^"]+)"\)/ |> Regex.scan(html, capture: :all_but_first) |> List.flatten()
+
+    for font <-
+          ~w(AtkinsonHyperlegible-Regular AtkinsonHyperlegible-Bold Inter-Regular Inter-Bold) do
+      assert url = Enum.find(urls, &(&1 =~ font)), "the sheet does not load #{font}"
+      conn = get(build_conn(), url)
+
+      assert response(conn, 200) != ""
+      assert get_resp_header(conn, "content-type") == ["font/ttf"]
+    end
+  end
+
   test "maximum-length text keeps every rectangle inside the page and unshared" do
     max_settings = struct(Setting, Map.merge(Settings.defaults(), max_strings()))
 

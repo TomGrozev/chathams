@@ -22,16 +22,32 @@ defmodule ChathamsWeb.SheetComponents do
     ~H"""
     <div id={@id} class="ledger-sheet">
       <style>
+        <%!-- Atkinson Hyperlegible slashes its zero, and staff could copy a slashed
+        zero into a box, so digits come from Inter. Inter also prints the letters that
+        Atkinson Hyperlegible lacks, such as the macron vowels. The paths are plain
+        because verified routes here would tie the router into a compile-time cycle. --%>
+        @font-face { font-family: "Ledger Digits"; font-weight: 400; unicode-range: U+30-39;
+          src: url("/fonts/Inter-Regular.ttf") format("truetype"); }
+        @font-face { font-family: "Ledger Digits"; font-weight: 700; unicode-range: U+30-39;
+          src: url("/fonts/Inter-Bold.ttf") format("truetype"); }
+        @font-face { font-family: "Ledger Text"; font-weight: 400;
+          src: url("/fonts/AtkinsonHyperlegible-Regular.ttf") format("truetype"); }
+        @font-face { font-family: "Ledger Text"; font-weight: 700;
+          src: url("/fonts/AtkinsonHyperlegible-Bold.ttf") format("truetype"); }
+        @font-face { font-family: "Ledger Fallback"; font-weight: 400;
+          src: url("/fonts/Inter-Regular.ttf") format("truetype"); }
+        @font-face { font-family: "Ledger Fallback"; font-weight: 700;
+          src: url("/fonts/Inter-Bold.ttf") format("truetype"); }
         .ledger-sheet { background: #fff; color: #000; }
         .ledger-sheet * { box-sizing: border-box; }
         .ledger-page { position: relative; overflow: hidden; width: 297mm; height: 210mm;
           background: #fff; color: #000; margin: 0 auto; }
-        .ledger-sheet p { margin: 0; font-family: "Atkinson Hyperlegible", "DejaVu Sans", Arial, sans-serif; }
+        .ledger-sheet p { margin: 0; font-family: "Ledger Digits", "Ledger Text", "Ledger Fallback", sans-serif; }
         .ledger-marker { position: absolute; }
         .ledger-text { position: absolute; overflow: hidden; }
         .ledger-title { font-size: 19pt; font-weight: 700; line-height: 1; }
         .ledger-tagline { font-size: 9pt; line-height: 1.2; }
-        .ledger-instruction { font-size: 8pt; line-height: 1.2; }
+        .ledger-instruction { font-size: 9pt; line-height: 1.2; }
         .ledger-instruction-lead { font-weight: 700; }
         .ledger-column-heading { font-size: 8pt; font-weight: 700; line-height: 1; white-space: nowrap; }
         .ledger-name { font-size: 11pt; font-weight: 700; line-height: 1.15; }

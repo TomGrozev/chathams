@@ -106,7 +106,8 @@ defmodule ChathamsWeb.Admin.SheetPrintLive do
       <script :type={Phoenix.LiveView.ColocatedHook} name=".PrintSheet">
         export default {
           mounted() {
-            this.handleEvent("print", () => window.print())
+            // Printing before the sheet fonts arrive would leave their text out.
+            this.handleEvent("print", () => document.fonts.ready.then(() => window.print()))
           }
         }
       </script>
