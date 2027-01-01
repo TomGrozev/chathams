@@ -6,6 +6,7 @@ defmodule Chathams.Release do
   require Logger
 
   alias Blank.Accounts
+  alias Blank.Accounts.User
   alias Blank.Audit.AuditLog
 
   @app :chathams
@@ -85,18 +86,56 @@ defmodule Chathams.Release do
   end
 
   defp register_admin(repo, email, password) do
-    with {:ok, user} <- Accounts.register_user(%{email: email, password: password}, repo: repo),
-         {:ok, _user} <-
-           Accounts.update_roles(user, [:admin],
-             source: "release",
-             audit_context: AuditLog.system()
-           ) do
-      Logger.info("created admin #{email}")
-      :ok
-    else
-      {:error, %Ecto.Changeset{} = changeset} ->
-        raise "could not create admin #{email}: #{inspect(changeset.errors)}"
+    case repo.get_by(User, email: email) do
+      nil ->
+        with {:ok, user} <-
+               Accounts.register_user(%{email: email, password: password}, repo: repo),
+             {:ok, _user} <- grant_admin(user) do
+          Logger.info("created admin #{email}")
+          :ok
+        else
+          {:error, %Ecto.Changeset{} = changeset} ->
+            raise "could not create admin #{email}: #{inspect(changeset.errors)}"
+        end
+
+      %User{roles: roles} = user ->
+        handle_existing(email, user, roles)
     end
+  end
+
+  defp handle_existing(email, user, roles) do
+    cond do
+      :admin in roles ->
+        Logger.info("admin #{email} already exists")
+        :ok
+
+      # A previous run registered the address and then failed to add the
+      # role. An address that already has any other role belongs to someone,
+      # so it is never silently made an admin.
+      roles == [] ->
+        grant_admin!(email, user)
+
+      true ->
+        raise "#{email} already belongs to a user who is not an admin; refusing to change its roles"
+    end
+  end
+
+  defp grant_admin!(email, user) do
+    case grant_admin(user) do
+      {:ok, _user} ->
+        Logger.info("granted admin to #{email}")
+        :ok
+
+      {:error, %Ecto.Changeset{} = changeset} ->
+        raise "could not grant admin to #{email}: #{inspect(changeset.errors)}"
+    end
+  end
+
+  defp grant_admin(user) do
+    Accounts.update_roles(user, [:admin],
+      source: "release",
+      audit_context: AuditLog.system()
+    )
   end
 
   defp repos do
