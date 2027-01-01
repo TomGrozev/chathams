@@ -181,26 +181,7 @@ defmodule Chathams.Scans do
   """
   @spec delete_scan(Scan.t()) :: {:ok, Scan.t()} | {:error, :posted | term()}
   def delete_scan(%Scan{} = scan) do
-    result =
-      Repo.transaction(fn ->
-        case Repo.one(from s in Scan, where: s.id == ^scan.id, lock: "FOR UPDATE") do
-          nil ->
-            Repo.rollback(:not_found)
-
-          %Scan{} = locked ->
-            if Scan.unposted?(locked) do
-              locked = Repo.preload(locked, pages: from(p in Page, order_by: p.number))
-              keys = files(locked)
-
-              case Repo.delete(locked) do
-                {:ok, _deleted} -> {locked, keys}
-                {:error, reason} -> Repo.rollback(reason)
-              end
-            else
-              Repo.rollback(:posted)
-            end
-        end
-      end)
+    result = Repo.transaction(fn -> delete_locked_scan(scan.id) end)
 
     with {:ok, {deleted, keys}} <- result do
       broadcast_change(deleted)
@@ -209,6 +190,27 @@ defmodule Chathams.Scans do
         :ok -> {:ok, deleted}
         {:error, reason} -> {:error, reason}
       end
+    end
+  end
+
+  defp delete_locked_scan(scan_id) do
+    case Repo.one(from s in Scan, where: s.id == ^scan_id, lock: "FOR UPDATE") do
+      nil -> Repo.rollback(:not_found)
+      %Scan{} = locked -> delete_unposted_scan(locked)
+    end
+  end
+
+  defp delete_unposted_scan(locked) do
+    if Scan.unposted?(locked) do
+      locked = Repo.preload(locked, pages: from(p in Page, order_by: p.number))
+      keys = files(locked)
+
+      case Repo.delete(locked) do
+        {:ok, _deleted} -> {locked, keys}
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    else
+      Repo.rollback(:posted)
     end
   end
 

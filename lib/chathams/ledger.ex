@@ -438,16 +438,7 @@ defmodule Chathams.Ledger do
   @spec match_row(Scan.t(), Row.t(), Staff.t() | String.t()) ::
           {:ok, Row.t()} | {:error, decision_error()}
   def match_row(%Scan{} = scan, %Row{} = row, staff_or_sid) do
-    scan_transaction(scan, fn scan ->
-      with {:ok, row, page} <- fetch_row(scan, row),
-           :ok <- editable(scan, page) do
-        if row_posts_boxes?(row) do
-          match_row_staff(row, staff_or_sid)
-        else
-          {:ok, row}
-        end
-      end
-    end)
+    scan_editable_row(scan, row, fn row -> match_row_staff(row, staff_or_sid) end)
   end
 
   defp match_row_staff(row, staff_or_sid) do
@@ -469,16 +460,7 @@ defmodule Chathams.Ledger do
   @spec import_row_from_directory(Scan.t(), Row.t(), Entry.t()) ::
           {:ok, Row.t()} | {:error, decision_error()}
   def import_row_from_directory(%Scan{} = scan, %Row{} = row, %Entry{} = entry) do
-    scan_transaction(scan, fn scan ->
-      with {:ok, row, page} <- fetch_row(scan, row),
-           :ok <- editable(scan, page) do
-        if row_posts_boxes?(row) do
-          import_row_staff(row, entry)
-        else
-          {:ok, row}
-        end
-      end
-    end)
+    scan_editable_row(scan, row, fn row -> import_row_staff(row, entry) end)
   end
 
   defp import_row_staff(row, entry) do
@@ -501,16 +483,18 @@ defmodule Chathams.Ledger do
   @spec create_staff_for_row(Scan.t(), Row.t(), map()) ::
           {:ok, Row.t()} | {:error, decision_error()}
   def create_staff_for_row(%Scan{} = scan, %Row{} = row, attrs) do
-    scan_transaction(scan, fn scan ->
-      with {:ok, row, page} <- fetch_row(scan, row),
-           :ok <- editable(scan, page) do
-        if row_posts_boxes?(row) do
-          create_row_staff(row, attrs)
-        else
-          {:ok, row}
-        end
-      end
-    end)
+    scan_editable_row(scan, row, fn row -> create_row_staff(row, attrs) end)
+  end
+
+  defp scan_editable_row(scan, row, action) do
+    scan_transaction(scan, fn scan -> editable_row(scan, row, action) end)
+  end
+
+  defp editable_row(scan, row, action) do
+    with {:ok, row, page} <- fetch_row(scan, row),
+         :ok <- editable(scan, page) do
+      if row_posts_boxes?(row), do: action.(row), else: {:ok, row}
+    end
   end
 
   defp create_row_staff(row, attrs) do
