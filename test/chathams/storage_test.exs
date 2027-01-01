@@ -32,6 +32,21 @@ defmodule Chathams.StorageTest do
       assert :ok = Storage.delete(key)
     end
 
+    test "replaces a file without writing into the old one" do
+      key = "scans/1/pages/1.png"
+      path = Path.join(@local_root, key)
+
+      :ok = Storage.put(key, "old image")
+      # A second name for the old file shows whether its own bytes were touched.
+      kept = Path.join(@local_root, "kept.png")
+      File.ln!(path, kept)
+
+      assert :ok = Storage.put(key, "new image")
+      assert {:ok, "new image"} = Storage.get(key)
+      assert File.read!(kept) == "old image"
+      assert File.ls!(Path.dirname(path)) == ["1.png"]
+    end
+
     test "refuses a key that would escape the root" do
       assert {:error, :invalid_key} = Storage.put("../escape", "x")
       assert {:error, :invalid_key} = Storage.get("/etc/passwd")
