@@ -1,5 +1,10 @@
 defmodule ChathamsWeb.Admin.SheetPrintLive do
-  @moduledoc false
+  @moduledoc """
+  The ledger sheet print page.
+
+  The page skips Blank's admin layout so the browser prints only the sheets.
+  The controls and the way back to the admin pages show on screen only.
+  """
 
   use ChathamsWeb, :live_view
   use Blank.Authorization, :sheet
@@ -7,21 +12,6 @@ defmodule ChathamsWeb.Admin.SheetPrintLive do
   alias Chathams.Accounts
   alias Chathams.Settings
   alias Chathams.Sheet
-
-  on_mount {__MODULE__, :active_link}
-
-  @doc false
-  @spec on_mount(atom(), map(), map(), Phoenix.LiveView.Socket.t()) ::
-          {:cont, Phoenix.LiveView.Socket.t()}
-  def on_mount(:active_link, _params, _session, socket) do
-    # Blank.Nav only assigns an active link for registered admin pages. This
-    # route is a LiveView inside the admin block, so give the layout a keyless
-    # link after Blank's own hook runs.
-    {:cont,
-     attach_hook(socket, :sheet_print_active_link, :handle_params, fn _params, _uri, socket ->
-       {:cont, assign(socket, :active_link, %{key: :sheet_print})}
-     end)}
-  end
 
   @impl Phoenix.LiveView
   def mount(_params, _session, socket) do
@@ -33,7 +23,7 @@ defmodule ChathamsWeb.Admin.SheetPrintLive do
      |> assign(:extra_blank_sheets, extra)
      |> assign(:pages, build_pages(extra))
      |> assign(:form, to_form(%{"extra_blank_sheets" => Integer.to_string(extra)}, as: :print)),
-     layout: {Blank.LayoutView, :admin}}
+     layout: false}
   end
 
   @impl Phoenix.LiveView
@@ -68,25 +58,30 @@ defmodule ChathamsWeb.Admin.SheetPrintLive do
   @impl Phoenix.LiveView
   def render(assigns) do
     ~H"""
-    <div id="sheet-print">
-      <.header>
-        Print ledger sheets
-        <:subtitle>Choose how many blank sheets follow the staff pages, then print.</:subtitle>
-      </.header>
+    <div id="sheet-print" phx-hook=".PrintSheet">
+      <div id="sheet-print-controls" class="mx-auto max-w-7xl p-6 print:hidden">
+        <.header>
+          Print ledger sheets
+          <:subtitle>Choose how many blank sheets follow the staff pages, then print.</:subtitle>
+          <:actions>
+            <.button navigate={Path.join(@path_prefix, "/home")}>Back to admin home</.button>
+          </:actions>
+        </.header>
 
-      <.form for={@form} id="sheet-print-form" phx-change="change-extra">
-        <.input
-          field={@form[:extra_blank_sheets]}
-          type="number"
-          min="0"
-          max="50"
-          label="Extra blank sheets"
-        />
-      </.form>
+        <.form for={@form} id="sheet-print-form" phx-change="change-extra">
+          <.input
+            field={@form[:extra_blank_sheets]}
+            type="number"
+            min="0"
+            max="50"
+            label="Extra blank sheets"
+          />
+        </.form>
 
-      <.button id="print-sheets" phx-click="print" class="mt-4">Print</.button>
+        <.button id="print-sheets" phx-click="print" variant="primary">Print</.button>
+      </div>
 
-      <div class="ledger-preview mt-6">
+      <div class="ledger-preview">
         <ChathamsWeb.SheetComponents.ledger_sheet
           pages={@pages}
           settings={@settings}

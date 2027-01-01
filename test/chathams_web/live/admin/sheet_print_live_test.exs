@@ -36,9 +36,30 @@ defmodule ChathamsWeb.Admin.SheetPrintLiveTest do
       |> render_change()
 
     assert page_count(html) == 4
+  end
+
+  test "Print asks the browser to print", %{conn: conn} do
+    {:ok, view, _html} = live(conn, @print_path)
+
+    assert has_element?(view, "#sheet-print[phx-hook$='.PrintSheet']")
 
     view |> element("#print-sheets") |> render_click()
-    assert has_element?(view, "#ledger-sheet-print")
+    assert_push_event(view, "print", %{})
+  end
+
+  test "only the ledger sheets reach the paper", %{conn: conn} do
+    AccountsFixtures.staff_fixture()
+    page = conn |> get(@print_path) |> html_response(200) |> LazyHTML.from_document()
+
+    assert Enum.empty?(LazyHTML.query(page, "nav"))
+    assert Enum.count(LazyHTML.query(page, "#sheet-print > :not(.print\\:hidden)")) == 1
+    assert Enum.count(LazyHTML.query(page, "#sheet-print > .ledger-preview .ledger-page")) == 1
+  end
+
+  test "the way back to the admin pages stays off the paper", %{conn: conn} do
+    {:ok, view, _html} = live(conn, @print_path)
+
+    assert has_element?(view, ~S|#sheet-print > .print\:hidden a[href="/admin/home"]|)
   end
 
   test "prints each staff row with its sid QR code and blank rows with seven sid cells", %{

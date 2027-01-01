@@ -45,6 +45,7 @@ defmodule ChathamsWeb.SheetComponents do
         .ledger-preview { overflow: auto; max-width: 100%; }
         @media print {
           @page { size: A4 landscape; margin: 0; }
+          .ledger-preview { overflow: visible; max-width: none; }
           .ledger-sheet { margin: 0; }
           .ledger-page { margin: 0; break-after: page; }
           .ledger-page:last-child { break-after: auto; }
