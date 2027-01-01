@@ -87,7 +87,7 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
         }
       )
       |> assign(will_post_open: true, post_confirm: false, blockers: [], exclude: nil)
-      |> assign(owner_query: "", owners: [], amount_error: nil)
+      |> assign(owner_query: "", owners: [], owners_replaced?: false, amount_error: nil)
       |> load()
 
     {:ok, open_first(socket, params["page"])}
@@ -402,6 +402,7 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
               amount_error={@amount_error}
               owners={@owners}
               owner_query={@owner_query}
+              owners_replaced?={@owners_replaced?}
               flag={@flag}
               number={@numbers[@ref]}
               group_left={@group_left}
@@ -629,6 +630,7 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
   attr :amount_error, :string
   attr :owners, :list
   attr :owner_query, :string
+  attr :owners_replaced?, :boolean, doc: "whether Enter just replaced the owners on screen"
   attr :flag, :any
   attr :number, :integer
   attr :group_left, :integer
@@ -761,6 +763,7 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
         phx-submit="pick_first_owner"
         class="space-y-1"
       >
+        <input type="hidden" name="shown_query" value={@owner_query} />
         <label class="rv-label" for="owner-query">Search the Directory by sid or name</label>
         <input
           id="owner-query"
@@ -770,7 +773,9 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
           phx-debounce="200"
           autocomplete="off"
         />
-        <p class="text-xs text-base-content/70">Press Enter to match the first result.</p>
+        <p id="owner-search-hint" role="status" class="text-xs text-base-content/70">
+          {owner_search_hint(@owners_replaced?, @owners)}
+        </p>
       </.form>
       <ul id="owners" class="space-y-1">
         <li :for={{owner, i} <- Enum.with_index(@owners)}>
@@ -966,12 +971,20 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
   end
 
   def handle_event("search_owners", %{"query" => query}, socket),
-    do: {:noreply, assign(socket, owner_query: query, owners: Ledger.find_row_owners(query))}
+    do: {:noreply, search_owners(socket, query)}
 
-  def handle_event("pick_first_owner", _params, %{assigns: %{owners: []}} = socket),
-    do: {:noreply, socket}
+  # A submit cancels the debounced search for the last keys typed, so the owners
+  # on screen can belong to earlier text. `shown_query` is the text they match.
+  def handle_event(
+        "pick_first_owner",
+        %{"query" => query, "shown_query" => query},
+        %{assigns: %{owner_query: query}} = socket
+      ) do
+    if socket.assigns.owners == [], do: {:noreply, socket}, else: pick_owner(socket, 0)
+  end
 
-  def handle_event("pick_first_owner", _params, socket), do: pick_owner(socket, 0)
+  def handle_event("pick_first_owner", %{"query" => query}, socket),
+    do: {:noreply, socket |> search_owners(query) |> assign(:owners_replaced?, true)}
 
   def handle_event("pick_owner", %{"index" => index}, socket),
     do: pick_owner(socket, String.to_integer(index))
@@ -1183,7 +1196,8 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
         draft: draft_for(current),
         amount_error: nil,
         owner_query: "",
-        owners: []
+        owners: [],
+        owners_replaced?: false
       )
 
     socket = if current, do: assign(socket, page_number: page_of(current).number), else: socket
@@ -1195,8 +1209,15 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
   end
 
   defp search_for_row(socket, {:row, _page, row}) do
-    query = row.sid || ""
-    assign(socket, owner_query: query, owners: Ledger.find_row_owners(query))
+    search_owners(socket, row.sid || "")
+  end
+
+  defp search_owners(socket, query) do
+    assign(socket,
+      owner_query: query,
+      owners: Ledger.find_row_owners(query),
+      owners_replaced?: false
+    )
   end
 
   defp decided(socket, {:ok, _record}),
@@ -1531,6 +1552,13 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
     do: if(String.contains?(sid, "?"), do: "", else: sid)
 
   defp sid_guess(_row), do: ""
+
+  defp owner_search_hint(true, []), do: "No staff or Directory entry matches this text."
+
+  defp owner_search_hint(true, _owners),
+    do: "These results are new. Press Enter again to match the first result."
+
+  defp owner_search_hint(false, _owners), do: "Press Enter to match the first result."
 
   defp flag_label(%Flag{kind: kind} = flag), do: "#{@groups[kind].label}: #{flag_place(flag)}"
 

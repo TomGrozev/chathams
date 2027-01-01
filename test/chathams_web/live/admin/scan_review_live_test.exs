@@ -274,6 +274,35 @@ defmodule ChathamsWeb.Admin.ScanReviewLiveTest do
     assert [_payment] = Ledger.payments_for_scan(posted)
   end
 
+  test "Enter in the owner search matches only results for the text in the field", %{
+    conn: conn,
+    staff: staff
+  } do
+    newcomer = staff_fixture()
+    {posted, page} = posted_with_open_excluded_page(staff)
+    [_box_flag, row_flag] = Ledger.list_excluded_page_flags(posted, page)
+    {:ok, view, _html} = live(conn, "/admin/scans/#{posted.id}/review?page=2")
+    view |> element("#settle-r-#{row_flag.row.id}") |> render_click()
+
+    view |> form("#owner-search", %{query: staff.sid}) |> render_change()
+    assert has_element?(view, "#owner-0", staff.sid)
+
+    # The submit overtakes the debounced search for the new text.
+    view |> form("#owner-search", %{query: newcomer.sid}) |> render_submit()
+    assert has_element?(view, "#owner-0", newcomer.sid)
+    assert has_element?(view, "#owner-search-hint[role=status]", "Press Enter again")
+    assert row_owner(posted, row_flag.row.id) == nil
+
+    view |> form("#owner-search", %{query: newcomer.sid}) |> render_submit()
+    assert row_owner(posted, row_flag.row.id) == newcomer.sid
+  end
+
+  defp row_owner(scan, row_id) do
+    Enum.find_value(Ledger.list_review_pages(scan), fn %{rows: rows} ->
+      Enum.find_value(rows, fn %{row: row} -> row.id == row_id && row.staff_sid end)
+    end)
+  end
+
   # Page 1 posts 5.00. Page 2 is excluded with an open box and a row without a
   # staff member, and a scan posted later holds the same three other boxes.
   defp posted_with_open_excluded_page(staff) do
