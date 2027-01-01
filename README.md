@@ -36,6 +36,17 @@ docker run -p 4000:4000 -v chathams-data:/data \
   ghcr.io/tomgrozev/chathams:latest
 ```
 
+The container's default command runs `/app/bin/migrate` before the server
+starts. It creates the database when the database user has the right to do so,
+then runs every pending migration; a database user without `CREATEDB` is fine
+when the database already exists, because a failed creation is logged and the
+migrations still run. To run the same step by hand:
+
+```
+docker run --rm -e DATABASE_URL=ecto://user:pass@host/chathams \
+  ghcr.io/tomgrozev/chathams:latest /app/bin/migrate
+```
+
 Secrets belong in the host's environment or secret store, never in the image.
 The full contract lives in `config/runtime.exs`; the non-obvious parts are:
 
