@@ -158,18 +158,15 @@ defmodule Chathams.Directory.Ldap do
     control = paged_control(cookie)
 
     case :eldap.search(handle, options, [control]) do
-      {:ok, {:eldap_search_result, entries, _referrals, _controls} = result} ->
+      {:ok, {:eldap_search_result, entries, _referrals, controls} = result} ->
         collected = collected ++ (entries |> Enum.map(&entry/1) |> Enum.reject(&is_nil/1))
 
-        case :eldap.paged_result_cookie(result) do
-          {:ok, next} when next in [nil, [], "", <<>>, :asn1_NOVALUE] ->
+        case next_cookie(result, controls) do
+          cookie when cookie in [nil, [], "", <<>>, :asn1_NOVALUE] ->
             {:ok, sort(collected)}
 
-          {:ok, next} ->
-            paged_search(handle, options, collected, next)
-
-          {:error, :no_cookie} ->
-            {:ok, sort(collected)}
+          cookie ->
+            paged_search(handle, options, collected, cookie)
         end
 
       {:error, reason} ->
@@ -177,6 +174,15 @@ defmodule Chathams.Directory.Ldap do
 
       other ->
         {:error, other}
+    end
+  end
+
+  defp next_cookie(_result, controls) when not is_list(controls), do: nil
+
+  defp next_cookie(result, _controls) do
+    case :eldap.paged_result_cookie(result) do
+      {:ok, cookie} -> cookie
+      {:error, :no_cookie} -> nil
     end
   end
 
@@ -211,12 +217,14 @@ defmodule Chathams.Directory.Ldap do
   defp first_value(value), do: value(value)
 
   defp value(value) when is_binary(value), do: value
-  defp value(value) when is_list(value), do: List.to_string(value)
+  defp value(value) when is_list(value), do: :erlang.list_to_binary(value)
   defp value(nil), do: nil
 
   defp sid(nil), do: nil
   defp sid(value), do: value |> to_string() |> String.trim() |> String.upcase()
 
-  defp charlist(value) when is_binary(value), do: String.to_charlist(value)
+  # :eldap encodes a list as raw octets, so a value must be the UTF-8 bytes of
+  # the string, not its code points.
+  defp charlist(value) when is_binary(value), do: :binary.bin_to_list(value)
   defp charlist(value), do: value
 end
