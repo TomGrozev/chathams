@@ -703,6 +703,7 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
         type="button"
         class="rv-link is-strong rv-press"
         phx-click="mark"
+        phx-value-ref={@ref}
         phx-value-as="empty"
       >
         Mark box empty
@@ -712,6 +713,7 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
         type="button"
         class="rv-link is-strong rv-press"
         phx-click="mark"
+        phx-value-ref={@ref}
         phx-value-as="unreadable"
       >
         Mark unreadable
@@ -786,7 +788,8 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
             type="button"
             class="rv-owner rv-press"
             phx-click="pick_owner"
-            phx-value-index={i}
+            phx-value-ref={@ref}
+            phx-value-sid={owner.sid}
           >
             <span>{owner.name} <span class="font-mono">{owner.sid}</span></span>
             <span class="rv-chip is-grey">
@@ -943,10 +946,10 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
     {:noreply, select(socket, ref)}
   end
 
-  # A reconnect replays the form that was open before it, and a second Enter can
-  # arrive after the first moved on. Both name a box that is no longer open.
+  # A reconnect replays the form that was open before it, and a second Enter or
+  # click can arrive after the first moved on. All name an item no longer open.
   def handle_event(event, %{"ref" => ref}, %{assigns: %{ref: open_ref}} = socket)
-      when event in ["draft", "commit"] and ref != open_ref,
+      when event in ["draft", "commit", "mark", "pick_owner"] and ref != open_ref,
       do: {:noreply, socket}
 
   def handle_event("draft", %{"amount" => amount}, socket),
@@ -989,14 +992,27 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
         %{"query" => query, "shown_query" => query},
         %{assigns: %{owner_query: query}} = socket
       ) do
-    if socket.assigns.owners == [], do: {:noreply, socket}, else: pick_owner(socket, 0)
+    case socket.assigns.owners do
+      [] -> {:noreply, socket}
+      [owner | _] -> pick_owner(socket, owner)
+    end
   end
 
   def handle_event("pick_first_owner", %{"query" => query}, socket),
     do: {:noreply, socket |> search_owners(query) |> assign(:owners_replaced?, true)}
 
-  def handle_event("pick_owner", %{"index" => index}, socket),
-    do: pick_owner(socket, String.to_integer(index))
+  # The results can change between the click and its arrival, so the click names
+  # the person and not a place in the list.
+  def handle_event("pick_owner", %{"sid" => sid}, socket) do
+    case Enum.find(socket.assigns.owners, &(&1.sid == sid)) do
+      nil ->
+        {:noreply,
+         put_flash(socket, :error, "The search results changed. Choose the owner again.")}
+
+      owner ->
+        pick_owner(socket, owner)
+    end
+  end
 
   def handle_event("create_staff", params, socket) do
     {:row, _page, row} = Map.fetch!(socket.assigns.index, socket.assigns.ref)
@@ -1260,9 +1276,8 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
       else: socket
   end
 
-  defp pick_owner(socket, i) do
+  defp pick_owner(socket, owner) do
     {:row, _page, row} = Map.fetch!(socket.assigns.index, socket.assigns.ref)
-    owner = Enum.at(socket.assigns.owners, i)
 
     result =
       case owner.source do

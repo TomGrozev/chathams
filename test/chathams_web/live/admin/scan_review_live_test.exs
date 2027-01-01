@@ -266,7 +266,7 @@ defmodule ChathamsWeb.Admin.ScanReviewLiveTest do
 
     view |> element("#box-p-#{price.id}") |> render_click()
     refute has_element?(view, "#amount-form")
-    render_click(view, "mark", %{"as" => "empty"})
+    render_click(view, "mark", %{"ref" => "p-#{price.id}", "as" => "empty"})
     assert render(view) =~ "This scan is already posted."
 
     view |> element("#include-page") |> render_click()
@@ -295,6 +295,48 @@ defmodule ChathamsWeb.Admin.ScanReviewLiveTest do
 
     view |> form("#owner-search", %{query: newcomer.sid}) |> render_submit()
     assert row_owner(posted, row_flag.row.id) == newcomer.sid
+  end
+
+  test "a late click on an owner never matches another person or row", %{
+    conn: conn,
+    staff: staff
+  } do
+    newcomer = staff_fixture()
+    {posted, page} = posted_with_open_excluded_page(staff)
+    [box_flag, row_flag] = Ledger.list_excluded_page_flags(posted, page)
+    row_ref = "r-#{row_flag.row.id}"
+    {:ok, view, _html} = live(conn, "/admin/scans/#{posted.id}/review?page=2")
+    view |> element("#settle-#{row_ref}") |> render_click()
+    view |> form("#owner-search", %{query: newcomer.sid}) |> render_change()
+
+    # The click was made on results that the search has since replaced.
+    render_click(view, "pick_owner", %{"ref" => row_ref, "sid" => staff.sid})
+    assert render(view) =~ "The search results changed."
+    assert row_owner(posted, row_flag.row.id) == nil
+
+    # The click was made on a row that is no longer open.
+    other_ref = "r-#{box_flag.box.row_id}"
+    render_click(view, "pick_owner", %{"ref" => other_ref, "sid" => newcomer.sid})
+    assert row_owner(posted, row_flag.row.id) == nil
+
+    view |> element("#owners button", newcomer.sid) |> render_click()
+    assert row_owner(posted, row_flag.row.id) == newcomer.sid
+  end
+
+  test "a second click on a mark never reaches the next box", ctx do
+    for as <- ["empty", "unreadable"] do
+      {:ok, view, _html} = live(ctx.conn, "/admin/scans/#{ctx.scan.id}/review")
+      view |> element("#box-p-#{ctx.b1.id}") |> render_click()
+      view |> element("#mark-#{as}") |> render_click()
+      assert has_element?(view, "#box-p-#{ctx.b2.id}[aria-pressed=true]")
+
+      render_click(view, "mark", %{"ref" => "p-#{ctx.b1.id}", "as" => as})
+      assert has_element?(view, "#box-p-#{ctx.b2.id}[aria-pressed=true]")
+      assert has_element?(view, "#commit", "Confirm 4.30")
+    end
+
+    [%{rows: [%{boxes: boxes}]}] = Ledger.list_review_pages(ctx.scan)
+    assert Enum.find(boxes, &(&1.id == ctx.b2.id)).review_state == "open"
   end
 
   test "an amount typed for one box never reaches another box", ctx do
