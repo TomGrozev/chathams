@@ -1754,6 +1754,133 @@ defmodule Chathams.LedgerTest do
       assert [%Flag{kind: :duplicate_page, page: flagged_page}] = Ledger.list_flags(first)
       assert flagged_page.id == excluded.id
     end
+
+    test "keeps each duplicate of an excluded page and includes it after the last one" do
+      staff = staff_fixture()
+      sheet = fn -> [page(1, [printed_row(1, staff.sid, boxes: three_price_boxes())])] end
+      {posted, page} = posted_with_excluded_page(sheet.(), :duplicate)
+
+      {:ok, second} = sheet.() |> scan_with() |> Ledger.ingest_scan()
+      {:ok, _second} = Ledger.post_scan(second)
+
+      assert {:error, {:blocked, [{:undecided_duplicate, first_duplicate}]}} =
+               Ledger.include_page(posted, page)
+
+      {:ok, third} = sheet.() |> scan_with() |> Ledger.ingest_scan()
+      [%Flag{duplicate: third_duplicate}] = Ledger.list_flags(third)
+      {:ok, _flag} = Ledger.decide_duplicate(third, third_duplicate, :keep)
+      {:ok, _third} = Ledger.post_scan(third)
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("12.00"))
+
+      assert {:ok, %{decision: "keep", page: %Page{excluded_at: %DateTime{}}}} =
+               Ledger.decide_duplicate(posted, first_duplicate, :keep)
+
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("12.00"))
+
+      assert [%Flag{kind: :duplicate_page, duplicate: last_duplicate}] =
+               Ledger.list_excluded_page_flags(posted, page)
+
+      assert last_duplicate.id != first_duplicate.id
+
+      assert {:ok, %{decision: "keep", page: %Page{excluded_at: nil}}} =
+               Ledger.decide_duplicate(posted, last_duplicate, :keep)
+
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("18.00"))
+      assert {:ok, %Page{excluded_at: nil}} = Ledger.include_page(posted, page)
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("18.00"))
+    end
+
+    test "stores Keep while a box is open and includes the page once it is settled" do
+      staff = staff_fixture()
+      boxes = three_price_boxes() ++ [price_box(4, "4.00", score: 0.4)]
+
+      {posted, page} =
+        posted_with_excluded_page(
+          [page(1, [printed_row(1, staff.sid, boxes: boxes)])],
+          :duplicate
+        )
+
+      {:ok, other} =
+        [page(1, [printed_row(1, staff.sid, boxes: three_price_boxes())])]
+        |> scan_with()
+        |> Ledger.ingest_scan()
+
+      {:ok, _other} = Ledger.post_scan(other)
+
+      assert {:error, {:blocked, _blockers}} = Ledger.include_page(posted, page)
+
+      assert [%Flag{kind: :low_score_amount, box: box}, %Flag{duplicate: duplicate}] =
+               Ledger.list_excluded_page_flags(posted, page)
+
+      assert {:ok, %{decision: "keep", page: %Page{excluded_at: %DateTime{}}}} =
+               Ledger.decide_duplicate(posted, duplicate, :keep)
+
+      assert [%Flag{kind: :low_score_amount}] = Ledger.list_excluded_page_flags(posted, page)
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("6.00"))
+
+      assert {:ok, %Purchase{}} = Ledger.confirm_box(posted, box)
+      assert {:ok, %Page{excluded_at: nil}} = Ledger.include_page(posted, page)
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("16.00"))
+    end
+
+    test "keeps boxes and rows read-only on a page excluded after Post" do
+      staff = staff_fixture()
+      other = staff_fixture()
+      boxes = [price_box(1, "5.00"), cash_box(1, "2.00")]
+
+      {:ok, scan} =
+        [page(1, [printed_row(1, staff.sid, boxes: boxes)])]
+        |> scan_with()
+        |> Ledger.ingest_scan()
+
+      {:ok, posted} = Ledger.post_scan(scan)
+
+      [%{page: page, rows: [%{row: row, boxes: [price, cash]}]}] =
+        Ledger.list_review_pages(posted)
+
+      # Post and the exclusion fall in the same second here.
+      {:ok, excluded} = Ledger.exclude_page(posted, page, :blank_page)
+      refute Ledger.page_editable?(posted, excluded)
+
+      for box <- [price, cash] do
+        assert {:error, :posted} = Ledger.confirm_box(posted, box)
+        assert {:error, :posted} = Ledger.save_box_amount(posted, box, "9.00")
+        assert {:error, :posted} = Ledger.mark_box_empty(posted, box)
+        assert {:error, :posted} = Ledger.mark_box_unreadable(posted, box)
+      end
+
+      assert {:error, :posted} = Ledger.add_box_amount(posted, row, :price_box, 2, "9.00")
+      assert {:error, :posted} = Ledger.match_row(posted, row, other.sid)
+
+      assert {:ok, %Page{excluded_at: nil}} = Ledger.include_page(posted, excluded)
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("3.00"))
+      assert [_payment] = Ledger.payments_for_scan(posted)
+    end
+
+    test "keeps a page excluded before Post editable when it is excluded again" do
+      staff = staff_fixture()
+
+      {posted, page} =
+        posted_with_excluded_page(
+          [page(1, [printed_row(1, staff.sid, boxes: [price_box(1, "5.00")])])],
+          :blank_page
+        )
+
+      assert {:ok, again} = Ledger.exclude_page(posted, page, :duplicate)
+      assert again.exclusion_reason == "duplicate"
+      assert Ledger.page_editable?(posted, again)
+
+      [%{rows: [%{boxes: [box]}]}] = Ledger.list_review_pages(posted)
+      assert {:ok, %Purchase{}} = Ledger.save_box_amount(posted, box, "4.00")
+    end
+  end
+
+  defp posted_with_excluded_page(reads, reason) do
+    {:ok, scan} = reads |> scan_with() |> Ledger.ingest_scan()
+    [%{page: page}] = Ledger.list_review_pages(scan)
+    {:ok, page} = Ledger.exclude_page(scan, page, reason)
+    {:ok, posted} = Ledger.post_scan(scan)
+    {posted, page}
   end
 
   defp unboxed_run(fun), do: Sandbox.unboxed_run(Repo, fun)

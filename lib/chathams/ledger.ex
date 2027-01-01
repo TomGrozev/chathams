@@ -283,6 +283,22 @@ defmodule Chathams.Ledger do
     |> flags_for(scan, [])
   end
 
+  @doc """
+  Returns what an admin must settle before `page`, an excluded page of `scan`,
+  can be included: its open box, row and page flags, then its undecided
+  duplicates, in the order of `list_flags/1`.
+
+  `include_page/3` runs duplicate detection first, so it can still find a
+  duplicate that is not listed here. An included page returns an empty list.
+  """
+  @spec list_excluded_page_flags(Scan.t(), Page.t()) :: [Flag.t()]
+  def list_excluded_page_flags(%Scan{} = scan, %Page{id: page_id}) do
+    scan
+    |> scan_pages()
+    |> Enum.filter(&(&1.id == page_id and &1.excluded_at != nil))
+    |> flags_for(scan, [page_id])
+  end
+
   defp scan_pages(%Scan{id: scan_id}) do
     Repo.all(from p in Page, where: p.scan_id == ^scan_id, order_by: p.number)
   end
@@ -511,6 +527,11 @@ defmodule Chathams.Ledger do
   Duplicate reason. Either decision closes the flag. Options are
   `:audit_context`, the admin making the decision; a system actor is the
   default.
+
+  On a posted scan, `:keep` also includes a page that was excluded as a
+  duplicate. When something else still blocks that inclusion, the decision is
+  stored and the page stays excluded. The returned flag then has its `page`
+  loaded, so the caller can tell which of the two happened.
   """
   @spec decide_duplicate(Scan.t(), DuplicateFlag.t(), DuplicateFlag.decision(), exclusion_opts()) ::
           {:ok, DuplicateFlag.t()} | {:error, decision_error()}
@@ -520,7 +541,7 @@ defmodule Chathams.Ledger do
       scan,
       fn scan ->
         with {:ok, duplicate_flag, page} <- fetch_duplicate_flag(scan, duplicate_flag),
-             :ok <- editable(scan, page) do
+             :ok <- duplicate_decidable(scan, page) do
           apply_duplicate_decision(scan, page, decision, duplicate_flag, opts)
         end
       end,
@@ -555,7 +576,8 @@ defmodule Chathams.Ledger do
 
   defp release_kept_page(scan, page, opts, flag) do
     case release_duplicate_page(scan, page, opts) do
-      {:ok, _page} -> {:ok, flag}
+      {:ok, page} -> {:ok, %{flag | page: page}}
+      {:error, {:blocked, _blockers}} -> {:ok, %{flag | page: page}}
       error -> error
     end
   end
@@ -578,14 +600,14 @@ defmodule Chathams.Ledger do
     scan_transaction(scan, fn scan ->
       with {:ok, page} <- fetch_page(scan, page),
            {:ok, note} <- exclusion_note(reason, Keyword.get(opts, :note)) do
-        exclude_page_tx(page, reason, note, audit_context)
+        exclude_page_tx(scan, page, reason, note, audit_context)
       end
     end)
   end
 
-  defp exclude_page_tx(page, reason, note, audit_context) do
+  defp exclude_page_tx(scan, page, reason, note, audit_context) do
     attrs = %{
-      excluded_at: now(),
+      excluded_at: exclusion_time(scan, page),
       excluded_by_id: actor_id(audit_context),
       exclusion_reason: to_string(reason),
       exclusion_note: note
@@ -604,6 +626,15 @@ defmodule Chathams.Ledger do
         {:error, changeset}
     end
   end
+
+  # `posted_before_exclusion?/2` compares this time with `posted_at`. A repeated
+  # exclusion therefore keeps the first time, and an exclusion after Post is
+  # always the later of the two although both are stored to the second.
+  defp exclusion_time(_scan, %Page{excluded_at: %DateTime{} = excluded_at}), do: excluded_at
+  defp exclusion_time(%Scan{posted_at: nil}, _page), do: now()
+
+  defp exclusion_time(%Scan{posted_at: posted_at}, _page),
+    do: Enum.max([now(), DateTime.add(posted_at, 1)], DateTime)
 
   @doc """
   Includes an excluded page again.
@@ -1956,11 +1987,33 @@ defmodule Chathams.Ledger do
 
   ## Decisions
 
-  # A posted scan is read-only on its included pages. An excluded page stays
-  # editable so the admin can settle the work that blocks including it again.
+  @doc """
+  Returns whether the boxes and rows of `page` can still be decided.
+
+  After Post only a page that never counted in a balance can: one excluded
+  before Post and not included since. The amounts of every other page change
+  only through a correction with a reason.
+  """
+  @spec page_editable?(Scan.t(), Page.t()) :: boolean()
+  def page_editable?(%Scan{} = scan, %Page{} = page), do: editable(scan, page) == :ok
+
   defp editable(%Scan{status: status}, _page) when status not in @posted_statuses, do: :ok
   defp editable(%Scan{}, %Page{excluded_at: nil}), do: {:error, :posted}
-  defp editable(%Scan{}, %Page{}), do: :ok
+
+  defp editable(scan, page) do
+    if posted_before_exclusion?(scan, page), do: {:error, :posted}, else: :ok
+  end
+
+  defp posted_before_exclusion?(%Scan{posted_at: posted_at}, %Page{excluded_at: excluded_at}),
+    do: DateTime.after?(excluded_at, posted_at)
+
+  # Including a page can find a new duplicate even when its amounts were posted
+  # before, so the decision stays open on every excluded page.
+  defp duplicate_decidable(%Scan{status: status}, _page) when status not in @posted_statuses,
+    do: :ok
+
+  defp duplicate_decidable(%Scan{}, %Page{excluded_at: nil}), do: {:error, :posted}
+  defp duplicate_decidable(%Scan{}, %Page{}), do: :ok
 
   defp scan_transaction(%Scan{} = scan, fun, opts \\ []) do
     Repo.transaction(fn ->
