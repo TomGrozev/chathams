@@ -11,6 +11,10 @@ defmodule ChathamsWeb.Admin.DuplicateCompare do
     * a cross when the box position holds a different amount,
     * a dash when the earlier box is not on this page at all.
 
+  The marks compare read amounts while a scan is in review. When an admin has
+  changed a box since, its cell strikes out the read amount and adds the one
+  that will count.
+
   Escape, the Close button, or the backdrop closes the overlay. The two
   decision buttons call `Chathams.Ledger.decide_duplicate/4` with the parent's
   `audit_context`, so an exclusion records the acting admin. After a decision
@@ -132,14 +136,20 @@ defmodule ChathamsWeb.Admin.DuplicateCompare do
 
           <div class="mt-5 grid gap-5 lg:grid-cols-2">
             <.page_mini
+              id={"duplicate-compare-earlier-page-#{@duplicate.id}"}
               title={"Page #{@comparison.matching_page.number}"}
               page={@comparison.matching_page}
               marks={@comparison.earlier_marks}
+              amounts={@comparison.earlier_amounts}
+              changed={@comparison.earlier_changed}
             />
             <.page_mini
+              id={"duplicate-compare-this-page-#{@duplicate.id}"}
               title={"Page #{@comparison.page.number}"}
               page={@comparison.page}
               marks={@comparison.current_marks}
+              amounts={@comparison.current_amounts}
+              changed={@comparison.current_changed}
             />
           </div>
 
@@ -155,6 +165,12 @@ defmodule ChathamsWeb.Admin.DuplicateCompare do
             <span class="flex items-center gap-1.5">
               <span class="inline-block size-2.5 rounded-full bg-amber-500"></span>
               Missing: the earlier box is not on this page
+            </span>
+            <span
+              :if={@comparison.earlier_changed != %{} or @comparison.current_changed != %{}}
+              id={"duplicate-compare-changed-#{@duplicate.id}"}
+            >
+              Changed in review: the mark compares the struck-out amount, and the other one counts
             </span>
           </div>
 
@@ -197,19 +213,22 @@ defmodule ChathamsWeb.Admin.DuplicateCompare do
     """
   end
 
+  attr :id, :string, required: true
   attr :title, :string, required: true
   attr :page, Page, required: true
   attr :marks, :map, required: true
+  attr :amounts, :map, required: true, doc: "the amounts the marks compare, by box"
+  attr :changed, :map, required: true, doc: "the amounts that count instead, by box"
 
   defp page_mini(assigns) do
     assigns =
       assigns
-      |> assign(:rows, mini_rows(assigns.page, assigns.marks))
+      |> assign(:rows, mini_rows(assigns))
       |> assign(:price_box_count, @price_box_count)
       |> assign(:cash_box_count, @cash_box_count)
 
     ~H"""
-    <section>
+    <section id={@id}>
       <h3 class="mb-1.5 flex items-baseline gap-2 text-sm font-semibold text-slate-800">
         {@title}
         <span :if={@page.excluded_at} class="text-xs font-normal text-rose-600">(excluded)</span>
@@ -223,67 +242,54 @@ defmodule ChathamsWeb.Admin.DuplicateCompare do
           <span class="truncate font-mono text-[9px] leading-5 text-slate-500" title={row.sid}>
             {row.sid}
           </span>
-          <span
-            :for={cell <- row.price}
-            class={cell_class(cell.mark)}
-            data-mark={cell.mark}
-            title={cell.title}
-          >
-            {cell.amount}
-          </span>
+          <.mini_box :for={cell <- row.price} cell={cell} />
           <span class="w-px bg-slate-200"></span>
-          <span
-            :for={cell <- row.cash}
-            class={cell_class(cell.mark)}
-            data-mark={cell.mark}
-            title={cell.title}
-          >
-            {cell.amount}
-          </span>
+          <.mini_box :for={cell <- row.cash} cell={cell} />
         </div>
       </div>
     </section>
     """
   end
 
-  defp mini_rows(page, marks) do
+  attr :cell, :map, required: true
+
+  defp mini_box(assigns) do
+    ~H"""
+    <span class={cell_class(@cell.mark)} data-mark={@cell.mark} title={@cell.title}>
+      <%= if @cell.changed? do %>
+        <del :if={@cell.amount} class="font-normal">{@cell.amount}</del>
+        <ins class="no-underline">{@cell.counts || "–"}</ins>
+      <% else %>
+        {@cell.amount}
+      <% end %>
+    </span>
+    """
+  end
+
+  defp mini_rows(%{page: page} = assigns) do
     page.read
     |> Map.get("rows", [])
     |> Enum.map(fn row ->
-      boxes = Map.new(row["boxes"] || [], &{{&1["kind"], &1["number"]}, &1})
       number = row["number"]
 
       %{
         sid: row["sid"] || "",
-        price:
-          Enum.map(1..@price_box_count, fn box_number ->
-            mini_cell(boxes, marks, number, "price_box", box_number)
-          end),
-        cash:
-          Enum.map(1..@cash_box_count, fn box_number ->
-            mini_cell(boxes, marks, number, "cash_paid_box", box_number)
-          end)
+        price: for(n <- 1..@price_box_count, do: mini_cell(assigns, {number, :price_box, n})),
+        cash: for(n <- 1..@cash_box_count, do: mini_cell(assigns, {number, :cash_paid_box, n}))
       }
     end)
   end
 
-  defp mini_cell(boxes, marks, row_number, kind, box_number) do
-    box = Map.get(boxes, {kind, box_number})
-    mark = mark_at(marks, row_number, kind, box_number)
+  defp mini_cell(%{marks: marks, amounts: amounts, changed: changed}, box_key) do
+    mark = marks[box_key]
 
     %{
-      amount: if(box, do: box["amount"] || "", else: ""),
+      amount: amounts[box_key],
+      changed?: Map.has_key?(changed, box_key),
+      counts: changed[box_key],
       mark: mark,
       title: cell_title(mark)
     }
-  end
-
-  defp mark_at(marks, row_number, "price_box", box_number) do
-    Map.get(marks, {row_number, :price_box, box_number})
-  end
-
-  defp mark_at(marks, row_number, "cash_paid_box", box_number) do
-    Map.get(marks, {row_number, :cash_paid_box, box_number})
   end
 
   defp cell_title(:match), do: "Same box and amount on both pages"
@@ -293,7 +299,7 @@ defmodule ChathamsWeb.Admin.DuplicateCompare do
 
   defp cell_class(mark) do
     [
-      "flex h-5 items-center justify-center overflow-hidden rounded-[2px] border text-[9px] leading-none tabular-nums",
+      "flex min-h-5 flex-col items-center justify-center overflow-hidden rounded-[2px] border text-[9px] leading-none tabular-nums",
       mark_class(mark)
     ]
   end

@@ -60,6 +60,51 @@ defmodule ChathamsWeb.Admin.DuplicateCompareTest do
     refute has_element?(view, overlay)
   end
 
+  test "shows the amounts the marks compare, not the amounts first read", %{conn: conn} do
+    staff = staff_fixture()
+    same = [price_box(2, "2.00"), price_box(3, "3.00")]
+
+    earlier =
+      read_scan([page(1, [printed_row(1, staff.sid, [price_box(1, "1.20") | same])])], "a")
+
+    [%{rows: [%{boxes: [misread | _]}]}] = Ledger.list_review_pages(earlier)
+    {:ok, _box} = Ledger.save_box_amount(earlier, misread, "4.20")
+    {:ok, _posted} = Ledger.post_scan(earlier)
+
+    later = read_scan([page(1, [printed_row(1, staff.sid, [price_box(1, "4.20") | same])])], "b")
+    duplicate = later |> Ledger.list_flags() |> Enum.find_value(& &1.duplicate)
+    {:ok, view, _html} = live_compare(conn, later)
+    view |> element("#duplicate-compare-open-#{duplicate.id}") |> render_click()
+
+    html = render(view)
+    assert mark_count(html, "match") == 6
+    assert html =~ "4.20"
+    refute html =~ "1.20"
+  end
+
+  test "shows the amount that will count beside a read amount an admin changed", %{conn: conn} do
+    staff = staff_fixture()
+    boxes = [price_box(1, "1.20"), price_box(2, "2.00"), price_box(3, "3.00")]
+    _earlier = read_scan([page(1, [printed_row(1, staff.sid, boxes)])], "a")
+    later = read_scan([page(1, [printed_row(1, staff.sid, boxes)])], "b")
+
+    [%{rows: [%{boxes: [corrected, emptied | _]}]}] = Ledger.list_review_pages(later)
+    {:ok, _box} = Ledger.save_box_amount(later, corrected, "4.80")
+    {:ok, _box} = Ledger.mark_box_empty(later, emptied)
+
+    duplicate = later |> Ledger.list_flags() |> Enum.find_value(& &1.duplicate)
+    {:ok, view, _html} = live_compare(conn, later)
+    view |> element("#duplicate-compare-open-#{duplicate.id}") |> render_click()
+
+    this_page = "#duplicate-compare-this-page-#{duplicate.id}"
+    assert has_element?(view, "#{this_page} [data-mark=match] del", "1.20")
+    assert has_element?(view, "#{this_page} [data-mark=match] ins", "4.80")
+    assert has_element?(view, "#{this_page} [data-mark=match] del", "2.00")
+    assert has_element?(view, "#{this_page} [data-mark=match] ins", "–")
+    refute has_element?(view, "#{this_page} del", "3.00")
+    assert mark_count(render(view), "match") == 6
+  end
+
   test "excludes the page and closes the flag from the compare view", %{conn: conn} do
     staff = staff_fixture()
     reads = [page(1, [printed_row(1, staff.sid, three_price_boxes())])]

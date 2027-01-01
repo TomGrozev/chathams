@@ -340,6 +340,18 @@ defmodule ChathamsWeb.Admin.ScanReviewLiveTest do
     assert has_element?(view, "#post-excluded", "Page 2")
   end
 
+  test "compares the open boxes of a posted scan's excluded page", %{conn: conn, staff: staff} do
+    {posted, page} = posted_with_open_excluded_page(staff)
+    {:error, {:blocked, _blockers}} = Ledger.include_page(posted, page)
+    duplicate = posted |> Ledger.list_excluded_page_flags(page) |> Enum.find_value(& &1.duplicate)
+
+    {:ok, view, _html} = live(conn, "/admin/scans/#{posted.id}/review?page=2")
+    view |> element("#settle-d-#{duplicate.id}") |> render_click()
+    view |> element("#duplicate-compare-open-#{duplicate.id}") |> render_click()
+
+    assert has_element?(view, "#duplicate-compare-overlay-#{duplicate.id}", "3 of 3 sample boxes")
+  end
+
   defp row_owner(scan, row_id) do
     Enum.find_value(Ledger.list_review_pages(scan), fn %{rows: rows} ->
       Enum.find_value(rows, fn %{row: row} -> row.id == row_id && row.staff_sid end)

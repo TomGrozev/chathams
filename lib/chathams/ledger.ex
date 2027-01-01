@@ -139,6 +139,10 @@ defmodule Chathams.Ledger do
   position there. `current_marks` covers the boxes of this page that the
   earlier page accounts for, so the view can mark both sides. Amounts and read
   state come from the same fingerprint the match share used.
+  `earlier_amounts` and `current_amounts` hold those amounts for every filled
+  box, so the view shows what the marks compare.
+  `earlier_changed` and `current_changed` hold the boxes an admin's decision
+  makes count at another amount than that, or at nothing (`nil`).
   """
   @type duplicate_comparison :: %{
           page: Page.t(),
@@ -147,7 +151,11 @@ defmodule Chathams.Ledger do
           matched: non_neg_integer(),
           sample_count: non_neg_integer(),
           earlier_marks: %{comparison_box_key() => box_mark()},
-          current_marks: %{comparison_box_key() => :match | :differs}
+          current_marks: %{comparison_box_key() => :match | :differs},
+          earlier_amounts: %{comparison_box_key() => String.t()},
+          current_amounts: %{comparison_box_key() => String.t()},
+          earlier_changed: %{comparison_box_key() => String.t() | nil},
+          current_changed: %{comparison_box_key() => String.t() | nil}
         }
 
   @type exclusion_error :: decision_error() | :note_required
@@ -368,8 +376,10 @@ defmodule Chathams.Ledger do
     matching_page = Repo.get!(Page, duplicate.matching_page_id)
 
     earlier = page_boxes(matching_page.id, fingerprint_mode(scan_status(matching_page.scan_id)))
-    current = page_boxes(page.id, fingerprint_mode(scan_status(page.scan_id)))
+    current = page_boxes(page.id, include_fingerprint_mode(scan_status(page.scan_id)))
     {earlier_marks, current_marks, matched} = mark_boxes(earlier, current)
+    earlier_amounts = amounts_by_box(earlier)
+    current_amounts = amounts_by_box(current)
 
     %{
       page: page,
@@ -378,8 +388,23 @@ defmodule Chathams.Ledger do
       matched: matched,
       sample_count: length(earlier),
       earlier_marks: earlier_marks,
-      current_marks: current_marks
+      current_marks: current_marks,
+      earlier_amounts: earlier_amounts,
+      current_amounts: current_amounts,
+      earlier_changed: changed_amounts(matching_page.id, earlier_amounts),
+      current_changed: changed_amounts(page.id, current_amounts)
     }
+  end
+
+  defp amounts_by_box(boxes), do: Map.new(boxes, &{box_key(&1), &1.amount})
+
+  defp changed_amounts(page_id, compared) do
+    counted = page_id |> page_boxes(:posting) |> amounts_by_box()
+
+    for {key, _amount} <- Map.merge(compared, counted),
+        counted[key] != compared[key],
+        into: %{},
+        do: {key, counted[key]}
   end
 
   @doc """
@@ -1782,7 +1807,7 @@ defmodule Chathams.Ledger do
   defp detect_page_against_all(scan, page) do
     settings = Settings.get()
     candidates = duplicate_candidates(:all)
-    current = fingerprint(page.id, include_fingerprint_mode(scan))
+    current = fingerprint(page.id, include_fingerprint_mode(scan.status))
 
     Enum.each(candidates, fn candidate ->
       other = candidate.page
@@ -1811,10 +1836,10 @@ defmodule Chathams.Ledger do
     )
   end
 
-  defp include_fingerprint_mode(%Scan{status: status}) when status in @posted_statuses,
-    do: :posting
-
-  defp include_fingerprint_mode(_scan), do: :read
+  # An excluded page of a posted scan can hold open boxes, which count at their
+  # read amount once the page is included.
+  defp include_fingerprint_mode(status) when status in @posted_statuses, do: :posting
+  defp include_fingerprint_mode(_status), do: :read
 
   defp detect_candidate_duplicate(scan, page, candidate, current, minimum, required_share) do
     other = candidate.page
