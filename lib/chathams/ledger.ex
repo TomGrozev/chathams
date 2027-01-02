@@ -1340,7 +1340,8 @@ defmodule Chathams.Ledger do
 
   It applies the rules `post_scan/2` applies: an open box posts its read
   amount, a confirmed or saved box its amount, an empty or unreadable box
-  nothing. For a posted scan it is what Post changed.
+  nothing. For a posted scan it is what Post changed, with cash taken from the
+  scan's payments so a payment correction shows in the summary.
   """
   @spec will_post(Scan.t()) :: will_post()
   def will_post(%Scan{} = scan) do
@@ -1356,6 +1357,7 @@ defmodule Chathams.Ledger do
           do: {row, box, amount}
 
     {purchases, cash} = Enum.split_with(posting, fn {_, box, _} -> match?(%Purchase{}, box) end)
+    cash = if posted?(scan), do: scan_cash_items(scan), else: cash
 
     %{
       purchases: length(purchases),
@@ -1379,6 +1381,22 @@ defmodule Chathams.Ledger do
 
   defp balance_change({_row, %Purchase{}, amount}), do: amount
   defp balance_change({_row, %CashPaidBoxRead{}, amount}), do: Decimal.negate(amount)
+  defp balance_change({_row, %Payment{}, amount}), do: Decimal.negate(amount)
+
+  # A posted scan's cash summary follows its Payment rows, which corrections
+  # edit directly. A legacy payment links to no box, so reading box amounts
+  # would keep showing the original figure.
+  defp scan_cash_items(%Scan{id: scan_id}) do
+    from(pay in Payment,
+      join: r in Row,
+      on: r.id == pay.row_id,
+      join: p in Page,
+      on: p.id == r.page_id,
+      where: p.scan_id == ^scan_id and is_nil(p.excluded_at),
+      select: {r, pay, pay.amount}
+    )
+    |> Repo.all()
+  end
 
   @doc """
   Saves a typed amount into a box that was read as empty, so it posts.
@@ -1573,13 +1591,14 @@ defmodule Chathams.Ledger do
     end
   end
 
-  # A box with no ink carries no record. A box whose characters the reader
-  # could not turn into a storable amount stays open as unreadable, so the
-  # admin can see it and decide it.
+  # A box with no ink carries no record. A box with ink whose characters the
+  # reader could not turn into a storable amount stays open as unreadable, so
+  # the admin can see its crop and decide it. The reader crops a box only when
+  # it holds ink, so an amount and a crop both missing mean an empty box.
   defp ingest_box_amount(box) do
     case box["amount"] do
       nil ->
-        if (box["characters"] || []) == [], do: :empty, else: :unreadable
+        if inked?(box), do: :unreadable, else: :empty
 
       amount ->
         case read_amount(amount) do
@@ -1588,6 +1607,9 @@ defmodule Chathams.Ledger do
         end
     end
   end
+
+  defp inked?(box),
+    do: not is_nil(box["crop_key"]) or (box["characters"] || []) != []
 
   defp read_amount(%Decimal{} = amount) do
     case valid_amount(amount) do

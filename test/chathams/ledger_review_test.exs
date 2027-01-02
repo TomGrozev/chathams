@@ -7,7 +7,7 @@ defmodule Chathams.LedgerReviewTest do
   import Chathams.ScansFixtures
 
   alias Chathams.Ledger
-  alias Chathams.Ledger.{CashPaidBoxRead, Purchase}
+  alias Chathams.Ledger.{CashPaidBoxRead, Payment, Purchase}
   alias Chathams.Repo
   alias Chathams.Scan.{BoxRead, PageRead, RowRead}
   alias Chathams.Scans
@@ -80,6 +80,38 @@ defmodule Chathams.LedgerReviewTest do
       ])
 
     assert Ledger.will_post(scan).staff == 1
+  end
+
+  test "will_post/1 follows corrected payments, including a legacy payment with no box link" do
+    staff = staff_fixture()
+
+    scan =
+      ingested([
+        page(1, [
+          row(1, staff.sid, [
+            box(:price_box, 1, "10.00"),
+            box(:cash_paid_box, 1, "4.00")
+          ])
+        ])
+      ])
+
+    {:ok, posted} = Ledger.post_scan(scan)
+    payment = Repo.get_by!(Payment, staff_sid: staff.sid)
+
+    assert {:ok, _} = Ledger.correct_payment(posted, payment, "6.00", "Misread cash box")
+    assert %{cash_payments: 1, cash_total: total} = Ledger.will_post(posted)
+    assert Decimal.equal?(total, "6.00")
+
+    Repo.query!("update payments set cash_paid_box_read_id = null where id = $1", [payment.id])
+
+    Repo.query!("update cash_paid_box_reads set amount = 4.00 where id = $1", [
+      payment.cash_paid_box_read_id
+    ])
+
+    legacy = Repo.get!(Payment, payment.id)
+    assert {:ok, _} = Ledger.correct_payment(posted, legacy, "5.00", "Legacy cash box")
+    assert %{cash_payments: 1, cash_total: legacy_total} = Ledger.will_post(posted)
+    assert Decimal.equal?(legacy_total, "5.00")
   end
 
   test "add_box_amount/5 fills a box read as empty and it posts" do

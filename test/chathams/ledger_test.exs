@@ -70,6 +70,34 @@ defmodule Chathams.LedgerTest do
       refute Enum.any?(flags, &match?(%Flag{box: %Purchase{number: 2}}, &1))
     end
 
+    test "keeps an inked box with no amount for review and creates nothing for an empty box" do
+      staff = staff_fixture()
+
+      reads = [
+        page(1, [
+          printed_row(1, staff.sid,
+            boxes: [
+              price_box(1, nil, crop: <<1, 2, 3>>),
+              price_box(2, nil),
+              cash_box(1, nil)
+            ]
+          )
+        ])
+      ]
+
+      assert {:ok, scan} = Ledger.ingest_scan(scan_with(reads))
+
+      assert [%{rows: [%{boxes: [price]}]}] = Ledger.list_review_pages(scan)
+      assert %Purchase{number: 1, review_state: "unreadable", read_amount: nil} = price
+      refute Repo.get_by(Purchase, row_id: price.row_id, number: 2)
+      refute Repo.get_by(CashPaidBoxRead, row_id: price.row_id, number: 1)
+      assert {:ok, _crop} = Scans.price_box_crop(scan, 1, 1, 1)
+
+      assert [%Flag{kind: :low_score_amount, box: %Purchase{id: id}}] = Ledger.list_flags(scan)
+      assert id == price.id
+      assert {:error, {:blocked, [_ | _]}} = Ledger.post_scan(scan)
+    end
+
     test "matches a confident printed row and a confident blank row to staff" do
       staff = staff_fixture()
 
@@ -2373,7 +2401,7 @@ defmodule Chathams.LedgerTest do
       characters: characters,
       score: score,
       cuts: Keyword.get(opts, :cuts, []),
-      crop: <<1, 2, 3>>
+      crop: Keyword.get(opts, :crop, if(amount || characters != [], do: <<1, 2, 3>>))
     }
   end
 end

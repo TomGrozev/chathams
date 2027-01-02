@@ -94,6 +94,62 @@ defmodule ChathamsWeb.Admin.ScanReviewLiveTest do
     assert has_element?(view, "#will-post-line", "purchase")
   end
 
+  test "an inked box with no amount shows its image, blocks Post, and posts the typed value",
+       ctx do
+    scan =
+      ingested([
+        page(1, [
+          row(1, ctx.staff.sid, [
+            box(:price_box, 1, "1.20"),
+            box(:price_box, 2, nil)
+          ])
+        ])
+      ])
+
+    [%{rows: [%{boxes: [_, unreadable]}]}] = Ledger.list_review_pages(scan)
+    assert unreadable.review_state == "unreadable"
+
+    {:ok, view, _html} = live(ctx.conn, "/admin/scans/#{scan.id}/review")
+
+    assert has_element?(view, "#box-p-#{unreadable.id}[aria-pressed=true]")
+    assert has_element?(view, "#card-title", "price box 2")
+    assert has_element?(view, "#box-crop img")
+    assert has_element?(view, "#post-scan[disabled]")
+
+    view |> form("#amount-form", %{amount: "2.00"}) |> render_submit()
+    assert Decimal.equal?(Ledger.will_post(scan).purchase_total, "3.20")
+    refute has_element?(view, "#post-scan[disabled]")
+
+    view |> element("#post-scan") |> render_click()
+    view |> element("#post-confirm") |> render_click()
+    assert Scans.get_scan!(scan.id).status == "posted"
+    assert Decimal.equal?(Ledger.balance(ctx.staff), "3.20")
+  end
+
+  test "an inked box with no amount can be marked empty and then posts without it", ctx do
+    scan =
+      ingested([
+        page(1, [
+          row(1, ctx.staff.sid, [
+            box(:price_box, 1, "1.20"),
+            box(:price_box, 2, nil)
+          ])
+        ])
+      ])
+
+    {:ok, view, _html} = live(ctx.conn, "/admin/scans/#{scan.id}/review")
+    assert has_element?(view, "#post-scan[disabled]")
+
+    view |> element("#mark-empty") |> render_click()
+    assert Decimal.equal?(Ledger.will_post(scan).purchase_total, "1.20")
+    refute has_element?(view, "#post-scan[disabled]")
+
+    view |> element("#post-scan") |> render_click()
+    view |> element("#post-confirm") |> render_click()
+    assert Scans.get_scan!(scan.id).status == "posted"
+    assert Decimal.equal?(Ledger.balance(ctx.staff), "1.20")
+  end
+
   test "posting asks for confirmation and leaves the scan read only", ctx do
     {:ok, view, _html} = live(ctx.conn, "/admin/scans/#{ctx.scan.id}/review")
 
@@ -735,14 +791,21 @@ defmodule ChathamsWeb.Admin.ScanReviewLiveTest do
   defp box(kind, number, amount, opts \\ []) do
     score = Keyword.get(opts, :score, 0.99)
 
+    characters =
+      Keyword.get(
+        opts,
+        :characters,
+        if(amount, do: [%{char: "1", score: score, x_px: 0}], else: [])
+      )
+
     %BoxRead{
       kind: kind,
       number: number,
-      amount: Decimal.new(amount),
-      characters: [%{char: "1", score: score, x_px: 0}],
+      amount: amount && Decimal.new(amount),
+      characters: characters,
       score: score,
       cuts: Keyword.get(opts, :cuts, []),
-      crop: <<1, 2, 3>>
+      crop: Keyword.get(opts, :crop, <<1, 2, 3>>)
     }
   end
 

@@ -1672,7 +1672,13 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
     do: "Marked unreadable: type a value or mark it empty."
 
   defp read_text(%{read_amount: %Decimal{} = read}), do: amount_string(read)
-  defp read_text(box), do: Enum.map_join(box.characters || [], &char/1)
+
+  defp read_text(box) do
+    case Enum.map_join(box.characters || [], &char/1) do
+      "" -> "?"
+      text -> text
+    end
+  end
 
   defp lowest_text(%{characters: [_ | _] = characters}),
     do: ", lowest character #{characters |> Enum.map(&score/1) |> Enum.min() |> format_score()}"
@@ -1752,6 +1758,13 @@ defmodule ChathamsWeb.Admin.ScanReviewLive do
 
   defp group_left(flags, kind),
     do: flags |> Enum.filter(&(&1.kind == kind)) |> Enum.uniq_by(&flag_ref/1) |> length()
+
+  defp flag_meaning(
+         %Flag{kind: :low_score_amount, box: %{review_state: "unreadable"}},
+         _threshold
+       ),
+       do:
+         "The box has ink the reader could not read as an amount. Type a value or mark it empty."
 
   defp flag_meaning(%Flag{kind: :low_score_amount}, threshold),
     do:
