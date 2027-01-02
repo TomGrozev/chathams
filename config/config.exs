@@ -7,6 +7,10 @@
 # General application configuration
 import Config
 
+# IANA time zones. TIME_ZONE in config/runtime.exs selects the zone that
+# reminders and other scheduled work run in.
+config :elixir, :time_zone_database, Tz.TimeZoneDatabase
+
 config :chathams,
   ecto_repos: [Chathams.Repo],
   generators: [timestamp_type: :utc_datetime]
@@ -14,11 +18,63 @@ config :chathams,
 config :blank,
   endpoint: ChathamsWeb.Endpoint,
   repo: Chathams.Repo,
-  user_module: Chathams.Accounts.Staff,
-  user_table: :staff,
-  user_table_pk: :sid,
-  user_table_pk_type: :string,
-  use_local_timezone: true
+  use_local_timezone: true,
+  non_admin_home: "/"
+
+# Blank owns sign-in and the admin gate. `roles` makes Blank accept the admin
+# role, and `admin_roles` lets Chathams admins into the panel. `policy_module`
+# decides who passes the gate, since Blank's default policy denies everyone but
+# a system admin. See `Chathams.Authorization.Policy`.
+config :blank, :authorization,
+  roles: [:admin],
+  admin_roles: [:system_admin, :admin],
+  policy_module: Chathams.Authorization.Policy
+
+# The AD FS provider stores the configured sid claim as Blank's user
+# `external_id`; StaffAuth matches that value to a staff sid. Runtime config
+# replaces the claim name when DIRECTORY_SID_ATTRIBUTE is set.
+config :blank, :identity, external_id_claim: %{adfs: "sAMAccountName"}
+
+# Scan files. Deploy config in config/runtime.exs swaps in S3; the local disk
+# adapter is the default and writes under the mounted volume.
+config :chathams, Chathams.Storage,
+  adapter: Chathams.Storage.Local,
+  root: Path.expand("../tmp/scan_storage", __DIR__)
+
+# Oban owns background work. Queues are here so dev and test start; deploy
+# config sets the Cron plugin's time zone and the production queue sizes. Scan
+# expiry and reminders run once a day; a test replaces the crontab with no
+# plugins so nothing fires.
+#
+# Lifeline rescues jobs left executing by a killed or redeployed node. Measured
+# here on 2 schedulers: one A4 sheet renders and reads in 4.2 s warm (5.7 s
+# cold), and its PDF page is 60 KB. Estimated worst case at the 50 MB upload
+# cap: about 840 such pages, or roughly 59 minutes. Real scans are larger per
+# page, so fewer fit; two hours keeps a clear margin over the worst case and
+# shortens the admin's wait for a stuck read.
+config :chathams, Oban,
+  repo: Chathams.Repo,
+  queues: [scan_reading: 2, scan_expiry: 1, reminders: 1],
+  plugins: [
+    {Oban.Plugins.Lifeline, rescue_after: {2, :hours}},
+    {Oban.Plugins.Cron,
+     crontab: [
+       {"0 3 * * *", Chathams.Scans.ExpiryWorker},
+       {"0 8 * * *", Chathams.Reminders.Worker}
+     ]}
+  ]
+
+# The Directory. The sid attribute is one deploy setting; `Chathams.Directory`
+# is the only reader of it. Test config swaps the adapter for the in-memory one.
+config :chathams, Chathams.Directory,
+  adapter: Chathams.Directory.Ldap,
+  sid_attribute: "sAMAccountName",
+  host: "localhost",
+  port: 636,
+  base_dn: "",
+  bind_dn: "",
+  bind_password: "",
+  ca_file: nil
 
 # Configure the endpoint
 config :chathams, ChathamsWeb.Endpoint,

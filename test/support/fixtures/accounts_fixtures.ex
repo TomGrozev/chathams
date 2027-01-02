@@ -5,7 +5,7 @@ defmodule Chathams.AccountsFixtures do
   """
 
   @doc """
-  Generate a unique staff sid.
+  Generate a unique staff sid: three letters then four digits.
   """
   @spec unique_staff_sid() :: String.t()
   def unique_staff_sid do
@@ -14,18 +14,17 @@ defmodule Chathams.AccountsFixtures do
       |> Kernel.<>(Integer.to_string(System.unique_integer([:positive])))
       |> String.slice(-4, 4)
 
-    "tst" <> suffix
+    "TST" <> suffix
   end
 
   @doc """
-  Generate a staff.
+  Generate a staff member.
   """
   @spec staff_fixture(map()) :: Chathams.Accounts.Staff.t()
   def staff_fixture(attrs \\ %{}) do
     {:ok, staff} =
       attrs
       |> Enum.into(%{
-        balance: 120.5,
         first_name: "some first_name",
         last_name: "some last_name",
         sid: unique_staff_sid()

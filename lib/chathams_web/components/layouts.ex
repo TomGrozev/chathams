@@ -5,6 +5,8 @@ defmodule ChathamsWeb.Layouts do
   """
   use ChathamsWeb, :html
 
+  import ChathamsWeb.PortalComponents, only: [balance_text: 1, money: 1]
+
   # Embed all files in layouts/* within this module.
   # The default root.html.heex file contains the HTML
   # skeleton of your application, namely HTML headers
@@ -12,94 +14,86 @@ defmodule ChathamsWeb.Layouts do
   embed_templates "layouts/*"
 
   @doc """
-  Renders your app layout.
-
-  This function is typically invoked from every template,
-  and it often contains your application menu, sidebar,
-  or similar.
+  Renders the staff portal layout: the Chathams mark, the portal pages and
+  sign out. Admin pages use Blank's layout instead.
 
   ## Examples
 
-      <Layouts.app flash={@flash}>
+      <Layouts.app flash={@flash} current={:history}>
         <h1>Content</h1>
       </Layouts.app>
 
   """
   attr :flash, :map, required: true, doc: "the map of flash messages"
 
-  attr :current_scope, :map,
+  attr :current, :atom,
     default: nil,
-    doc: "the current [scope](https://hexdocs.pm/phoenix/scopes.html)"
+    values: [nil, :balance, :history, :statement, :claims, :prices],
+    doc: "the portal page shown; nil hides the portal pages, as on the not-staff page"
+
+  attr :reminder, :map,
+    default: nil,
+    doc: "the banner content from `Chathams.Reminders.current/1`, nil when there is none"
 
   slot :inner_block, required: true
 
   @spec app(map()) :: Phoenix.LiveView.Rendered.t()
   def app(assigns) do
     ~H"""
-    <div class="navbar bg-base-100 shadow-md">
-      <div class="navbar-start">
-        <div class="dropdown">
-          <div tabindex="0" role="button" class="btn btn-ghost lg:hidden">
-            <svg
-              xmlns="http://www.w3.org/2000/svg"
-              class="h-5 w-5"
-              fill="none"
-              viewBox="0 0 24 24"
-              stroke="currentColor"
+    <div class="pt">
+      <header class="pt-header">
+        <div class="pt-wrap">
+          <span class="pt-mark">Chathams</span>
+          <nav :if={@current} class="pt-nav" aria-label="Your account">
+            <.link
+              :for={{page, label, path} <- portal_pages()}
+              id={"nav-#{page}"}
+              navigate={path}
+              aria-current={page == @current && "page"}
             >
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2"
-                d="M4 6h16M4 12h8m-8 6h16"
-              />
-            </svg>
-          </div>
-          <ul
-            tabindex="-1"
-            class="menu menu-sm dropdown-content bg-base-100 rounded-box z-1 mt-3 w-52 p-2 shadow"
-          >
-            <li><a>My Debt</a></li>
-          </ul>
+              {label}
+            </.link>
+          </nav>
+          <.link id="sign-out" href="/auth/log_out" method="delete" class="pt-signout">
+            Sign out
+          </.link>
         </div>
-        <a class="btn btn-ghost text-xl">Chathams</a>
-      </div>
-      <div class="navbar-center hidden lg:flex">
-        <ul class="menu menu-horizontal px-1">
-          <li><a>My Debt</a></li>
-        </ul>
-      </div>
-      <div class="navbar-end">
-        <div class="dropdown dropdown-end">
-          <div tabindex="0" role="button" class="btn btn-ghost btn-circle avatar">
-            <div class="w-10 rounded-full">
-              <img
-                alt="Tailwind CSS Navbar component"
-                src="https://img.daisyui.com/images/stock/photo-1534528741775-53994a69daeb.webp"
-              />
-            </div>
-          </div>
-          <ul
-            tabindex="-1"
-            class="menu menu-sm dropdown-content bg-base-100 rounded-box z-1 mt-3 w-52 p-2 shadow"
-          >
-            <li><a>Profile</a></li>
-            <li><a>Settings</a></li>
-            <li><a class="text-rose-400">Logout</a></li>
-          </ul>
-        </div>
-      </div>
-      <div class="flex-none"></div>
-    </div>
+      </header>
 
-    <main class="px-4 py-20 sm:px-6 lg:px-8">
-      <div class="mx-auto max-w-2xl space-y-4">
+      <main class="pt-wrap pt-main">
+        <section
+          :if={@reminder}
+          id="reminder-banner"
+          class="pt-reminder"
+          data-level={@reminder.level}
+          role="status"
+        >
+          <p id="reminder-text" class="pt-reminder-text pt-linebreaks">{@reminder.text}</p>
+          <p class="pt-small">
+            Balance {balance_text(@reminder.balance)}, reminder limit {money(@reminder.limit)}.
+          </p>
+          <p class="pt-small pt-linebreaks">{@reminder.bank_details}</p>
+          <.link id="reminder-claim-link" navigate={~p"/claims"} class="pt-link">
+            Claim a bank transfer
+          </.link>
+        </section>
+
         {render_slot(@inner_block)}
-      </div>
-    </main>
+      </main>
 
-    <.flash_group flash={@flash} />
+      <.flash_group flash={@flash} />
+    </div>
     """
+  end
+
+  defp portal_pages do
+    [
+      {:balance, "Balance", ~p"/"},
+      {:history, "History", ~p"/history"},
+      {:statement, "Statement", ~p"/statement"},
+      {:claims, "Claims", ~p"/claims"},
+      {:prices, "Price list", ~p"/prices"}
+    ]
   end
 
   @doc """

@@ -1,0 +1,58 @@
+# Chathams release image for a CPU-only host.
+#
+# Build context is the chathams repo root.
+FROM hexpm/elixir:1.20.3-erlang-28.5.0.5-debian-bookworm-20260824-slim AS build
+
+ENV LANG=C.UTF-8 \
+    MIX_ENV=prod
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends \
+    build-essential \
+    ca-certificates \
+    git \
+  && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY mix.exs mix.lock ./
+RUN mix deps.get --only prod
+
+COPY . .
+
+RUN mix deps.compile
+
+RUN mix compile && mix assets.deploy && mix release
+
+FROM debian:bookworm-20260824-slim AS runtime
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    libgomp1 \
+    libncurses6 \
+    libssl3 \
+    libstdc++6 \
+  && rm -rf /var/lib/apt/lists/* \
+  && groupadd --system --gid 1000 chathams \
+  && useradd --system --uid 1000 --gid chathams --create-home --home-dir /app chathams \
+  && mkdir -p /app /data/storage \
+  && chown -R chathams:chathams /app /data
+
+WORKDIR /app
+
+COPY --from=build --chown=chathams:chathams /app/_build/prod/rel/chathams ./
+
+ENV HOME=/app \
+    PHX_SERVER=true \
+    PORT=4000 \
+    STORAGE_BACKEND=local \
+    STORAGE_PATH=/data/storage
+
+USER chathams
+
+EXPOSE 4000
+
+# bin/server runs bin/migrate (create the database when possible, then
+# migrate) before starting the release.
+CMD ["/app/bin/server"]

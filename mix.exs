@@ -21,7 +21,7 @@ defmodule Chathams.MixProject do
   def application do
     [
       mod: {Chathams.Application, []},
-      extra_applications: [:logger, :runtime_tools]
+      extra_applications: [:logger, :runtime_tools, :ssl, :eldap]
     ]
   end
 
@@ -46,7 +46,7 @@ defmodule Chathams.MixProject do
       {:postgrex, ">= 0.0.0"},
       {:phoenix_html, "~> 4.1"},
       {:phoenix_live_reload, "~> 1.2", only: :dev},
-      {:phoenix_live_view, "~> 1.1.0"},
+      {:phoenix_live_view, "~> 1.2.14"},
       {:lazy_html, ">= 0.1.0", only: :test},
       {:phoenix_live_dashboard, "~> 0.8.3"},
       {:esbuild, "~> 0.10", runtime: Mix.env() == :dev},
@@ -59,18 +59,26 @@ defmodule Chathams.MixProject do
        compile: false,
        depth: 1},
       {:swoosh, "~> 1.16"},
-      {:req, "~> 0.5"},
+      {:gen_smtp, "~> 1.3"},
+      {:csv, "~> 3.2"},
+      {:req, "~> 0.6"},
       {:telemetry_metrics, "~> 1.0"},
       {:telemetry_poller, "~> 1.0"},
       {:gettext, "~> 1.0"},
       {:jason, "~> 1.2"},
       {:dns_cluster, "~> 0.2.0"},
+      {:tz, "~> 0.28"},
       {:bandit, "~> 1.5"},
-      {:blank, path: "../blank"},
+      {:oban, "~> 2.24"},
+      {:aws_signature, "~> 0.4.3"},
+      {:blank,
+       git: "https://github.com/TomGrozev/blank.git",
+       ref: "08706d544681039377ba7dd3d875d7c2b573efdc"},
+      {:ueberauth_oidcc, "~> 0.4.2"},
+      {:eqrcode, "~> 0.2"},
       {:image, "~> 0.62"},
       {:evision, "~> 0.2"},
       {:pdfium, "~> 0.1"},
-      {:tesseract_ocr, "~> 0.1.5"},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:sobelow, "~> 0.13", only: [:dev, :test], runtime: false}
     ]
@@ -96,6 +104,9 @@ defmodule Chathams.MixProject do
         "phx.digest"
       ],
       precommit: [
+        # Compiling the dependencies first keeps their warnings out of the
+        # warnings-as-errors step, which then covers only chathams's own code.
+        "deps.compile",
         "compile --warnings-as-errors",
         "deps.unlock --unused",
         "format --check-formatted",

@@ -28,17 +28,57 @@ defmodule ChathamsWeb.Router do
     plug :accepts, ["json"]
   end
 
-  scope "/", ChathamsWeb do
-    pipe_through :browser
+  blank_auth("/auth")
 
-    get "/", PageController, :home
+  blank_authenticated "/",
+    live_session_name: :staff_portal,
+    on_mount: [
+      {Blank.Plugs.Auth, :ensure_authenticated},
+      {ChathamsWeb.StaffAuth, :staff}
+    ] do
+    live "/", ChathamsWeb.Portal.BalanceLive, :index
+    live "/history", ChathamsWeb.Portal.HistoryLive, :index
+    live "/statement", ChathamsWeb.Portal.StatementLive, :index
+    live "/claims", ChathamsWeb.Portal.ClaimsLive, :index
+    live "/prices", ChathamsWeb.Portal.PriceListLive, :index
   end
 
-  blank_admin "/admin" do
-    admin_page("/staff", ChathamsWeb.Admin.StaffLive)
-    admin_page("/sheets", ChathamsWeb.Admin.SheetsLive)
+  blank_authenticated "/not-staff",
+    live_session_name: :not_staff,
+    on_mount: [
+      {Blank.Plugs.Auth, :ensure_authenticated},
+      {ChathamsWeb.StaffAuth, :not_staff}
+    ] do
+    live "/", ChathamsWeb.Portal.NotStaffLive, :index
+  end
 
-    get "/sheets/sheet/blank", ChathamsWeb.SheetController, :blank
+  # Blank prepends custom hooks before its own auth hooks, so each scope names
+  # ensure_authenticated first. StaffAuth then runs with current_user set.
+  blank_admin "/admin",
+    on_mount: [
+      {Blank.Plugs.Auth, :ensure_authenticated},
+      {ChathamsWeb.StaffAuth, :admin_home}
+    ] do
+    live "/home", ChathamsWeb.Admin.HomeLive, :home
+    live "/reports/:report", ChathamsWeb.Admin.ReportLive, :show
+    get "/reports/:report/csv", ChathamsWeb.Admin.ReportsController, :download
+    live "/statements/:sid", ChathamsWeb.Admin.StatementLive, :show
+    live "/directory", ChathamsWeb.Admin.DirectoryLive, :index
+    live "/staff-csv", ChathamsWeb.Admin.StaffCsvLive, :index
+    admin_page("/staff", ChathamsWeb.Admin.StaffLive)
+    admin_page("/settings/chathams", ChathamsWeb.Admin.SettingsLive)
+    live "/sheets/print", ChathamsWeb.Admin.SheetPrintLive, :index
+    live "/scans", ChathamsWeb.Admin.ScanLive, :index
+    live "/scans/:id", ChathamsWeb.Admin.ScanLive, :show
+    live "/scans/:id/review", ChathamsWeb.Admin.ScanReviewLive, :review
+    live "/scans/:id/corrections", ChathamsWeb.Admin.CorrectionsLive, :show
+    admin_page("/payments", ChathamsWeb.Admin.PaymentsLive)
+    admin_page("/payment-claims", ChathamsWeb.Admin.PaymentClaimsLive)
+    admin_page("/adjustments", ChathamsWeb.Admin.AdjustmentsLive)
+    admin_page("/cash-counts", ChathamsWeb.Admin.CashCountsLive)
+    admin_page("/products", ChathamsWeb.Admin.ProductsLive)
+
+    live("/poster", ChathamsWeb.Admin.PosterLive, :poster)
   end
 
   # Other scopes may use custom stacks.
