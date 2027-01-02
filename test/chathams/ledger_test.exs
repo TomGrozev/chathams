@@ -1,3 +1,16 @@
+defmodule Chathams.LedgerTest.PartlyUnavailableDirectory do
+  @behaviour Chathams.Directory
+
+  alias Chathams.Directory.InMemory
+
+  @impl true
+  defdelegate search(query), to: InMemory
+
+  @impl true
+  def lookup("ABU0001" = sid), do: InMemory.lookup(sid)
+  def lookup(_sid), do: {:error, :unavailable}
+end
+
 defmodule Chathams.LedgerTest do
   # Not async: the Directory test adapter is a named process and the DB sandbox
   # is shared.
@@ -95,6 +108,7 @@ defmodule Chathams.LedgerTest do
 
       assert [%Flag{kind: :low_score_amount, box: %Purchase{id: id}}] = Ledger.list_flags(scan)
       assert id == price.id
+      assert {:error, %Ecto.Changeset{}} = Ledger.confirm_box(scan, price)
       assert {:error, {:blocked, [_ | _]}} = Ledger.post_scan(scan)
     end
 
@@ -150,6 +164,43 @@ defmodule Chathams.LedgerTest do
     test "leaves a handwritten sid for review when the Directory has a look-alike sid" do
       entry_fixture(%{sid: "ABU0001"})
       entry_fixture(%{sid: "ABV0001"})
+      reads = [page(1, [present_row(1, "ABU0001", boxes: [price_box(1, "2.00")])])]
+
+      assert {:ok, scan} = Ledger.ingest_scan(scan_with(reads))
+      assert [%Flag{kind: :handwritten_sid}] = Ledger.list_flags(scan)
+      assert ["ABU0001", "ABV0001"] = Enum.map(Ledger.find_row_owners("ABU0001"), & &1.sid)
+    end
+
+    test "leaves a staff member's handwritten sid for review when only the Directory has a look-alike" do
+      staff_fixture(%{sid: "ABU0001"})
+      entry_fixture(%{sid: "ABV0001"})
+      reads = [page(1, [present_row(1, "ABU0001", boxes: [price_box(1, "2.00")])])]
+
+      assert {:ok, scan} = Ledger.ingest_scan(scan_with(reads))
+      assert [%Flag{kind: :handwritten_sid}] = Ledger.list_flags(scan)
+      assert ["ABU0001", "ABV0001"] = Enum.map(Ledger.find_row_owners("ABU0001"), & &1.sid)
+    end
+
+    test "leaves a handwritten sid for review when two characters may be misread" do
+      staff_fixture(%{sid: "UU10001"})
+      staff_fixture(%{sid: "VV10001"})
+      reads = [page(1, [present_row(1, "UU10001", boxes: [price_box(1, "2.00")])])]
+
+      assert {:ok, scan} = Ledger.ingest_scan(scan_with(reads))
+      assert [%Flag{kind: :handwritten_sid}] = Ledger.list_flags(scan)
+    end
+
+    test "leaves a handwritten sid for review when a look-alike lookup fails" do
+      config = Application.fetch_env!(:chathams, Chathams.Directory)
+      on_exit(fn -> Application.put_env(:chathams, Chathams.Directory, config) end)
+
+      Application.put_env(
+        :chathams,
+        Chathams.Directory,
+        Keyword.put(config, :adapter, Chathams.LedgerTest.PartlyUnavailableDirectory)
+      )
+
+      entry_fixture(%{sid: "ABU0001"})
       reads = [page(1, [present_row(1, "ABU0001", boxes: [price_box(1, "2.00")])])]
 
       assert {:ok, scan} = Ledger.ingest_scan(scan_with(reads))

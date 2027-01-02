@@ -410,14 +410,16 @@ defmodule Chathams.Ledger do
   @doc """
   Confirms the amount the reader saw in `box`.
 
-  `box` may be a price box or a cash paid box. It posts as `read_amount`.
+  `box` may be a price box or a cash paid box. It posts as `read_amount`. A box
+  with no read amount has nothing to confirm and returns an error.
   """
   @spec confirm_box(Scan.t(), box()) :: {:ok, box()} | {:error, decision_error()}
   def confirm_box(%Scan{} = scan, box) do
     scan_transaction(scan, fn scan ->
       with {:ok, box, page} <- fetch_box(scan, box),
-           :ok <- editable(scan, page) do
-        update_box(box, %{review_state: "confirmed", amount: box.read_amount})
+           :ok <- editable(scan, page),
+           {:ok, amount} <- parse_amount(box.read_amount) do
+        update_box(box, %{review_state: "confirmed", amount: amount})
       end
     end)
   end
@@ -1364,7 +1366,7 @@ defmodule Chathams.Ledger do
       purchase_total: sum_amounts(purchases),
       cash_payments: length(cash),
       cash_total: sum_amounts(cash),
-      staff: count_changed_balances(posting),
+      staff: count_changed_balances(purchases ++ cash),
       excluded_pages: Enum.map(excluded, & &1.page)
     }
   end
@@ -1474,8 +1476,8 @@ defmodule Chathams.Ledger do
 
       %{owners: owners, directory_unavailable?: directory_unavailable?}
     else
-      {pool, directory_unavailable?} = owner_pool(query)
-      look_alikes = look_alike_sids(query)
+      look_alikes = if complete_sid?(query), do: look_alike_sids(query), else: []
+      {pool, directory_unavailable?} = owner_pool(query, look_alikes)
 
       owners =
         pool
@@ -1483,13 +1485,14 @@ defmodule Chathams.Ledger do
           &(String.contains?(&1.sid, query) or String.contains?(String.upcase(&1.name), query) or
               &1.sid in look_alikes)
         )
+        |> Enum.sort_by(&(&1.sid != query))
         |> Enum.take(5)
 
       %{owners: owners, directory_unavailable?: directory_unavailable?}
     end
   end
 
-  defp owner_pool(directory_query) do
+  defp owner_pool(directory_query, look_alikes \\ []) do
     staff =
       for s <- Accounts.list_staff(), is_nil(s.deactivated_at) do
         %{
@@ -1506,7 +1509,7 @@ defmodule Chathams.Ledger do
 
     {entries, directory_unavailable?} =
       case directory_query && Directory.search(directory_query) do
-        {:ok, entries} -> {entries, false}
+        {:ok, entries} -> {entries ++ directory_entries(look_alikes), false}
         {:error, _reason} -> {[], true}
         nil -> {[], false}
       end
@@ -1524,6 +1527,10 @@ defmodule Chathams.Ledger do
       end
 
     {staff ++ directory, directory_unavailable?}
+  end
+
+  defp directory_entries(sids) do
+    for sid <- sids, {:ok, entry} <- [Directory.lookup(sid)], do: entry
   end
 
   defp position_hits(query, sid) do
@@ -1648,7 +1655,7 @@ defmodule Chathams.Ledger do
 
   defp auto_match_row(%Row{kind: "blank"} = row, read, true, threshold) do
     if confident_cells?(read["cells"] || [], threshold) and complete_sid?(row.sid) and
-         not Repo.exists?(from(s in Staff, where: s.sid in ^look_alike_sids(row.sid))) do
+         no_look_alike?(row.sid) do
       case Repo.get(Staff, row.sid) do
         %Staff{} = staff -> update_row(row, %{staff_sid: staff.sid})
         nil -> auto_match_from_directory(row)
@@ -1658,18 +1665,34 @@ defmodule Chathams.Ledger do
     end
   end
 
-  # The line reader confidently reads a handwritten V as U, B as 6 and Z as 2.
-  # Returns the sids that one such misread would have turned into `sid`.
-  defp look_alike_sids(sid) do
-    for {read, written} <- [{"U", "V"}, {"6", "B"}, {"2", "Z"}],
-        {at, 1} <- :binary.matches(sid, read) do
-      binary_part(sid, 0, at) <> written <> binary_part(sid, at + 1, byte_size(sid) - at - 1)
-    end
+  # A failed Directory lookup does not prove the other sid is unused, so only
+  # `:not_found` clears a look-alike.
+  defp no_look_alike?(sid) do
+    look_alikes = look_alike_sids(sid)
+
+    not Repo.exists?(from(s in Staff, where: s.sid in ^look_alikes)) and
+      Enum.all?(look_alikes, &(Directory.lookup(&1) == {:error, :not_found}))
   end
+
+  # The line reader confidently reads a handwritten V as U, B as 6 and Z as 2.
+  # Returns every other sid that such misreads would have turned into `sid`.
+  # The count doubles with each such character, so call it only on a complete sid.
+  defp look_alike_sids(sid) do
+    sid
+    |> String.graphemes()
+    |> Enum.reduce([""], fn char, sids ->
+      for start <- sids, written <- written_as(char), do: start <> written
+    end)
+    |> List.delete(sid)
+  end
+
+  defp written_as("U"), do: ["U", "V"]
+  defp written_as("6"), do: ["6", "B"]
+  defp written_as("2"), do: ["2", "Z"]
+  defp written_as(char), do: [char]
 
   defp auto_match_from_directory(row) do
     with {:ok, entry} <- Directory.lookup(row.sid),
-         false <- Enum.any?(look_alike_sids(row.sid), &match?({:ok, _}, Directory.lookup(&1))),
          {:ok, staff} <- import_entry(entry) do
       update_row(row, %{staff_sid: staff.sid})
     else
@@ -2262,6 +2285,7 @@ defmodule Chathams.Ledger do
     )
   end
 
+  defp parse_amount(nil), do: {:error, invalid_amount("must be a number")}
   defp parse_amount(%Decimal{} = amount), do: validate_amount(amount)
 
   defp parse_amount(amount) when is_binary(amount) do

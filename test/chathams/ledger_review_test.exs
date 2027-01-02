@@ -112,6 +112,9 @@ defmodule Chathams.LedgerReviewTest do
     assert {:ok, _} = Ledger.correct_payment(posted, legacy, "5.00", "Legacy cash box")
     assert %{cash_payments: 1, cash_total: legacy_total} = Ledger.will_post(posted)
     assert Decimal.equal?(legacy_total, "5.00")
+
+    assert {:ok, _} = Ledger.correct_payment(posted, legacy, "10.00", "Paid in full")
+    assert Ledger.will_post(posted).staff == 0
   end
 
   test "add_box_amount/5 fills a box read as empty and it posts" do
