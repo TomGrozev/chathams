@@ -9,6 +9,14 @@ defmodule Mix.Tasks.Chathams.Cnn.Train do
   trains on the digits split and the letters split, with the letters mapped
   to classes 10 to 35, so its 36 classes are the ten digits then A to Z.
 
+  Every EMNIST glyph is turned into the two-level ink the app's reader feeds
+  the network before `Chathams.Scan.Cnn.preprocess/1`: it is cropped to its
+  ink, scaled with linear interpolation to the height it is drawn at on a
+  300 dpi sheet (111 px for the digit head, 77 px for the alphanumeric head),
+  and thresholded with Otsu. Every piece of the glyph is kept, so ink that
+  breaks into pieces stays in. Both the training and held-out glyphs go
+  through this, so the accuracy printed is for ink as the app sees it.
+
   The dataset is downloaded once into `_build/emnist` and is not committed.
   The weights it writes are committed.
 
@@ -30,6 +38,11 @@ defmodule Mix.Tasks.Chathams.Cnn.Train do
   alias Chathams.Scan.Cnn
 
   @url "https://biometrics.nist.gov/cs_links/EMNIST/gzip.zip"
+
+  # The glyph heights a 300 dpi sheet gives each head: a price box digit is
+  # 111 px high and a sid cell glyph is 77 px high.
+  @price_height 111
+  @cell_height 77
 
   @members ~w(
     emnist-digits-train-images-idx3-ubyte.gz
@@ -154,7 +167,8 @@ defmodule Mix.Tasks.Chathams.Cnn.Train do
     {train_images, train_labels} =
       subsample(digits_train_images, digits_train_labels, opts.samples)
 
-    {prepare(train_images), train_labels, prepare(digits_test_images), digits_test_labels}
+    {prepare(train_images, @price_height), train_labels,
+     prepare(digits_test_images, @price_height), digits_test_labels}
   end
 
   defp head_data(:alphanumeric, dir, opts) do
@@ -169,10 +183,20 @@ defmodule Mix.Tasks.Chathams.Cnn.Train do
     {letter_images, letter_labels} =
       subsample(letters_train_images, letters_train_labels, opts.samples)
 
-    train_images = Nx.concatenate([prepare(digit_images), prepare(letter_images)])
+    train_images =
+      Nx.concatenate([
+        prepare(digit_images, @cell_height),
+        prepare(letter_images, @cell_height)
+      ])
+
     train_labels = Nx.concatenate([digit_labels, letter_class(letter_labels)])
 
-    test_images = Nx.concatenate([prepare(digits_test_images), prepare(letters_test_images)])
+    test_images =
+      Nx.concatenate([
+        prepare(digits_test_images, @cell_height),
+        prepare(letters_test_images, @cell_height)
+      ])
+
     test_labels = Nx.concatenate([digits_test_labels, letter_class(letters_test_labels)])
 
     {train_images, train_labels, test_images, test_labels}
@@ -214,12 +238,170 @@ defmodule Mix.Tasks.Chathams.Cnn.Train do
     end
   end
 
-  defp prepare(images) do
-    images
-    |> Nx.to_batched(1)
-    |> Stream.map(fn one -> Cnn.preprocess(Nx.squeeze(one, axes: [0])) end)
-    |> Enum.to_list()
+  # Turns every glyph into the two-level ink the app's reader feeds the
+  # network, so training and inference see the same kind of glyph. One glyph is
+  # enlarged at a time, so the enlarged images do not pile up in memory.
+  @doc false
+  @spec prepare(Nx.Tensor.t(), pos_integer()) :: Nx.Tensor.t()
+  def prepare(images, height) do
+    {total, rows, columns} = Nx.shape(images)
+    binary = Nx.to_binary(images)
+
+    for index <- 0..(total - 1)//1 do
+      glyph = binary_part(binary, index * rows * columns, rows * columns)
+      glyph |> page_ink(height, columns) |> Cnn.preprocess()
+    end
     |> Nx.stack()
+  end
+
+  # Crops a glyph to its ink, enlarges it with linear interpolation to the
+  # height it has on a sheet, and thresholds it with Otsu. The whole glyph is
+  # kept, so a glyph whose ink breaks into pieces keeps every piece.
+  #
+  # Cnn.preprocess/1 is slow on a sheet-height image on the binary backend, so
+  # the ink is first reduced with the same pixel-centre sampling it uses. That
+  # is identical to letting preprocess reduce the sheet-height ink, as long as
+  # the reduced glyph still fills its box; otherwise the full ink goes through
+  # preprocess, which is the reference result.
+  defp page_ink(glyph, height, columns) do
+    case ink_bounds(glyph, columns) do
+      nil ->
+        Nx.broadcast(Nx.tensor(0, type: :u8), {1, 1})
+
+      {top, left, ink_height, ink_width} ->
+        crop =
+          for row <- top..(top + ink_height - 1), into: <<>> do
+            binary_part(glyph, row * columns + left, ink_width)
+          end
+
+        target_width = max(1, round(ink_width * height / ink_height))
+
+        crop
+        |> Evision.Mat.from_binary(:u8, ink_height, ink_width, 1)
+        |> Evision.resize({target_width, height},
+          interpolation: Evision.Constant.cv_INTER_LINEAR()
+        )
+        |> Evision.threshold(
+          0,
+          255,
+          Evision.Constant.cv_THRESH_BINARY() + Evision.Constant.cv_THRESH_OTSU()
+        )
+        |> elem(1)
+        |> Evision.Mat.to_nx(Nx.BinaryBackend)
+        |> Nx.reshape({height, target_width})
+        |> Nx.to_binary()
+        |> reduce_ink(target_width)
+    end
+  end
+
+  defp reduce_ink(binary, columns) do
+    case binary_ink_bounds(binary, columns) do
+      nil ->
+        Nx.broadcast(Nx.tensor(0, type: :u8), {1, 1})
+
+      {top, left, height, width} ->
+        crop =
+          for row <- top..(top + height - 1), into: <<>> do
+            binary_part(binary, row * columns + left, width)
+          end
+
+        longest = max(height, width)
+        target_height = max(1, div(height * 20 + div(longest, 2), longest))
+        target_width = max(1, div(width * 20 + div(longest, 2), longest))
+        small = sample(crop, height, width, target_height, target_width)
+
+        if binary_ink_bounds(small, target_width) == {0, 0, target_height, target_width} do
+          small |> Nx.from_binary(:u8) |> Nx.reshape({target_height, target_width})
+        else
+          crop |> Nx.from_binary(:u8) |> Nx.reshape({height, width})
+        end
+    end
+  end
+
+  # Bounding box of white (255) ink in a thresholded glyph; :binary.matches
+  # checks rows in C, which matters because the enlarged glyph is ~10k pixels.
+  defp binary_ink_bounds(glyph, columns), do: scan_rows(glyph, columns, 0, nil)
+
+  defp scan_rows(<<>>, _columns, _row, bounds), do: bounds_to_box(bounds)
+
+  defp scan_rows(glyph, columns, row, bounds) do
+    {line, rest} = :erlang.split_binary(glyph, columns)
+
+    matches = :binary.matches(line, <<255>>)
+
+    bounds =
+      case matches do
+        [] ->
+          bounds
+
+        _ ->
+          {first, 1} = hd(matches)
+          {last, 1} = List.last(matches)
+          extend_bounds(bounds, row, first, last)
+      end
+
+    scan_rows(rest, columns, row + 1, bounds)
+  end
+
+  defp bounds_to_box(nil), do: nil
+
+  defp bounds_to_box({top, bottom, left, right}) do
+    {top, left, bottom - top + 1, right - left + 1}
+  end
+
+  # Nearest-neighbour sampling at pixel centres, the same rule Cnn.preprocess/1
+  # uses, so the prepared 28 x 28 glyph matches the app's.
+  defp sample(binary, height, width, target_height, target_width) do
+    row_indices = sample_indices(target_height, height)
+
+    for row_index <- row_indices, into: <<>> do
+      row = binary_part(binary, row_index * width, width)
+
+      for column_index <- sample_indices(target_width, width), into: <<>> do
+        binary_part(row, column_index, 1)
+      end
+    end
+  end
+
+  defp sample_indices(target, source) do
+    for index <- 0..(target - 1)//1 do
+      div((2 * index + 1) * source, 2 * target)
+    end
+  end
+
+  # Top left corner and size of the ink's bounding box, or nil for a blank glyph.
+  defp ink_bounds(glyph, columns) do
+    glyph
+    |> :binary.bin_to_list()
+    |> Enum.chunk_every(columns)
+    |> Enum.with_index()
+    |> Enum.reduce(nil, fn {row, index}, bounds ->
+      case row_span(row) do
+        nil -> bounds
+        {first, last} -> extend_bounds(bounds, index, first, last)
+      end
+    end)
+    |> case do
+      nil -> nil
+      {top, bottom, left, right} -> {top, left, bottom - top + 1, right - left + 1}
+    end
+  end
+
+  defp extend_bounds(nil, row, first, last), do: {row, row, first, last}
+
+  defp extend_bounds({top, _bottom, left, right}, row, first, last) do
+    {top, row, min(left, first), max(right, last)}
+  end
+
+  # First and last column with ink in one glyph row.
+  defp row_span(row) do
+    row
+    |> Enum.with_index()
+    |> Enum.reduce(nil, fn
+      {0, _column}, span -> span
+      {_value, column}, nil -> {column, column}
+      {_value, column}, {first, _last} -> {first, column}
+    end)
   end
 
   defp train(head, images, labels, opts) do
