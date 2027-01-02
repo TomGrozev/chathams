@@ -129,6 +129,41 @@ defmodule Chathams.LedgerTest do
       refute staff.not_in_directory
     end
 
+    test "leaves a handwritten sid for review when a staff member has a look-alike sid" do
+      for {read, written} <- [
+            {"ABU0001", "ABV0001"},
+            {"A600001", "AB00001"},
+            {"AC20001", "ACZ0001"}
+          ] do
+        staff_fixture(%{sid: read})
+        staff_fixture(%{sid: written})
+        reads = [page(1, [present_row(1, read, boxes: [price_box(1, "2.00")])])]
+
+        assert {:ok, scan} = Ledger.ingest_scan(scan_with(reads))
+        assert [%Flag{kind: :handwritten_sid, read_value: ^read}] = Ledger.list_flags(scan)
+
+        assert read |> Ledger.find_row_owners() |> Enum.map(& &1.sid) |> Enum.sort() ==
+                 Enum.sort([read, written])
+      end
+    end
+
+    test "leaves a handwritten sid for review when the Directory has a look-alike sid" do
+      entry_fixture(%{sid: "ABU0001"})
+      entry_fixture(%{sid: "ABV0001"})
+      reads = [page(1, [present_row(1, "ABU0001", boxes: [price_box(1, "2.00")])])]
+
+      assert {:ok, scan} = Ledger.ingest_scan(scan_with(reads))
+      assert [%Flag{kind: :handwritten_sid}] = Ledger.list_flags(scan)
+    end
+
+    test "matches a handwritten sid whose look-alike belongs to nobody" do
+      staff_fixture(%{sid: "A600002"})
+      reads = [page(1, [present_row(1, "A600002", boxes: [price_box(1, "2.00")])])]
+
+      assert {:ok, scan} = Ledger.ingest_scan(scan_with(reads))
+      assert Ledger.list_flags(scan) == []
+    end
+
     test "leaves a low-confidence handwritten sid as a flag" do
       reads = [
         page(1, [

@@ -1432,7 +1432,8 @@ defmodule Chathams.Ledger do
 
   A seven-character sid with `?` for unread positions is ranked by matching
   positions and keeps candidates with at least four. Anything else matches part
-  of a name or sid. A staff member hides the Directory entry with the same sid.
+  of a name or sid, or a staff sid the reader confuses with the typed one. A
+  staff member hides the Directory entry with the same sid.
 
   When the Directory cannot be reached, `:directory_unavailable?` is true and
   the local staff matches are still returned.
@@ -1474,11 +1475,13 @@ defmodule Chathams.Ledger do
       %{owners: owners, directory_unavailable?: directory_unavailable?}
     else
       {pool, directory_unavailable?} = owner_pool(query)
+      look_alikes = look_alike_sids(query)
 
       owners =
         pool
         |> Enum.filter(
-          &(String.contains?(&1.sid, query) or String.contains?(String.upcase(&1.name), query))
+          &(String.contains?(&1.sid, query) or String.contains?(String.upcase(&1.name), query) or
+              &1.sid in look_alikes)
         )
         |> Enum.take(5)
 
@@ -1644,7 +1647,8 @@ defmodule Chathams.Ledger do
   end
 
   defp auto_match_row(%Row{kind: "blank"} = row, read, true, threshold) do
-    if confident_cells?(read["cells"] || [], threshold) and complete_sid?(row.sid) do
+    if confident_cells?(read["cells"] || [], threshold) and complete_sid?(row.sid) and
+         not Repo.exists?(from(s in Staff, where: s.sid in ^look_alike_sids(row.sid))) do
       case Repo.get(Staff, row.sid) do
         %Staff{} = staff -> update_row(row, %{staff_sid: staff.sid})
         nil -> auto_match_from_directory(row)
@@ -1654,16 +1658,22 @@ defmodule Chathams.Ledger do
     end
   end
 
-  defp auto_match_from_directory(row) do
-    case Directory.lookup(row.sid) do
-      {:ok, entry} ->
-        case import_entry(entry) do
-          {:ok, staff} -> update_row(row, %{staff_sid: staff.sid})
-          {:error, _changeset} -> :ok
-        end
+  # The line reader confidently reads a handwritten V as U, B as 6 and Z as 2.
+  # Returns the sids that one such misread would have turned into `sid`.
+  defp look_alike_sids(sid) do
+    for {read, written} <- [{"U", "V"}, {"6", "B"}, {"2", "Z"}],
+        {at, 1} <- :binary.matches(sid, read) do
+      binary_part(sid, 0, at) <> written <> binary_part(sid, at + 1, byte_size(sid) - at - 1)
+    end
+  end
 
-      {:error, _reason} ->
-        :ok
+  defp auto_match_from_directory(row) do
+    with {:ok, entry} <- Directory.lookup(row.sid),
+         false <- Enum.any?(look_alike_sids(row.sid), &match?({:ok, _}, Directory.lookup(&1))),
+         {:ok, staff} <- import_entry(entry) do
+      update_row(row, %{staff_sid: staff.sid})
+    else
+      _ -> :ok
     end
   end
 
