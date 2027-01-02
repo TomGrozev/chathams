@@ -1,7 +1,7 @@
 # The scan reads these files as text; they are the app's own file and markup
 # layer, so a path or a string that reaches disk or raw markup is always built
-# by the app: storage keys come from scan and page ids, the CNN weights path is
-# application config under priv, the render temp file is named by the code, the
+# by the app: storage keys come from scan and page ids, the PP-OCR model files
+# live under priv, the render temp file is named by the code, the
 # upload paths come from the server's upload directory, and the raw markup is a
 # QR SVG generated from a staff sid. Files, not checks, so a new path anywhere
 # else still shows up.
@@ -11,7 +11,7 @@
   ignore: [],
   ignore_files: [
     "lib/chathams/storage/local.ex",
-    "lib/chathams/scan/cnn.ex",
+    "lib/chathams/scan/line_reader.ex",
     "lib/chathams/scan/render.ex",
     "lib/chathams_web/components/sheet_components.ex",
     "lib/chathams_web/live/admin/products_live.ex",

@@ -78,9 +78,6 @@ defmodule Chathams.MixProject do
       {:eqrcode, "~> 0.2"},
       {:image, "~> 0.62"},
       {:evision, "~> 0.2"},
-      {:axon, "~> 0.8.1"},
-      {:polaris, "~> 0.2"},
-      {:exla, "~> 0.10"},
       {:pdfium, "~> 0.1"},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:sobelow, "~> 0.13", only: [:dev, :test], runtime: false}
