@@ -664,11 +664,15 @@ defmodule Chathams.Ledger do
   @doc """
   Includes an excluded page again.
 
-  The page counts in every report again. Including asks the admin again about
-  any duplicate pair where both pages now count: an earlier Exclude decision
-  reopens and, on a posted scan, blocks the inclusion until decided. A Keep
-  decision stands, so a page an admin judged different is not asked again; a
-  page can be excluded and included again.
+  The page counts in every report again. Each duplicate pair is checked by
+  its recorded flags before the current match share, preferring the flag on
+  the page being included: an Exclude on that page reopens whatever the share
+  is now, and a Keep stands, so a page an admin judged different is not asked
+  again. A flag left open or excluded on the other page moves onto this page,
+  so on a posted scan the inclusion blocks until decided and on a scan in
+  review the question is listed and blocks Post. A pair with no flag is asked
+  only when the higher of the two match shares meets the threshold; a page can
+  be excluded and included again.
 
   Including runs duplicate detection for the page against every readable page
   before the gates, before and after Post. An open duplicate flag therefore
@@ -1817,9 +1821,11 @@ defmodule Chathams.Ledger do
   end
 
   # An inclusion checks the page against every readable page, whichever one
-  # came first, and flags the included page so the flag stays decidable while
-  # the page is excluded. A pair an admin judged different with Keep is not
-  # asked again; a pair decided Exclude is opened because both pages now count.
+  # came first. Recorded flags are read before the current share, preferring
+  # the flag whose page is the one being included, so a decision on this page
+  # stands or reopens and a decision on the other page cannot hide it. On a
+  # posted scan the flag must sit on this page for the inclusion gate to see
+  # it; on a scan in review it must be listed in this scan's flags.
   defp detect_page_against_all(scan, page) do
     settings = Settings.get()
     candidates = duplicate_candidates(:all)
@@ -1830,42 +1836,79 @@ defmodule Chathams.Ledger do
 
       if other.id != page.id do
         earlier = fingerprint(other.id, fingerprint_mode(candidate.scan_status))
-        ask_about_matching_pair(page, other, earlier, current, settings)
+        ask_about_matching_pair(scan, page, other, earlier, current, settings)
       end
     end)
   end
 
-  defp ask_about_matching_pair(page, other, earlier, current, settings) do
-    case duplicate_match_share(
-           earlier,
-           current,
-           settings.duplicate_min_filled_boxes,
-           settings.duplicate_match_share
-         ) do
-      nil -> :ok
-      share -> ask_about_duplicate(page, other, share)
+  defp ask_about_matching_pair(scan, page, other, earlier, current, settings) do
+    minimum = settings.duplicate_min_filled_boxes
+    required = settings.duplicate_match_share
+    flags = duplicate_pair_flags(page, other)
+    own = Enum.find(flags, &(&1.page_id == page.id))
+    reverse = Enum.find(flags, &(&1.page_id == other.id))
+    share = pair_match_share(earlier, current, minimum, required)
+
+    case own do
+      %DuplicateFlag{decision: "exclude"} = flag -> reopen_duplicate_flag(flag)
+      %DuplicateFlag{} -> :ok
+      nil -> ask_without_own_flag(scan, page, other, reverse, share)
     end
   end
 
-  defp duplicate_flag_for_pair(page, other) do
-    Repo.one(
+  defp duplicate_pair_flags(page, other) do
+    Repo.all(
       from d in DuplicateFlag,
         where:
           (d.page_id == ^page.id and d.matching_page_id == ^other.id) or
-            (d.page_id == ^other.id and d.matching_page_id == ^page.id),
-        order_by: d.id,
-        limit: 1
+            (d.page_id == ^other.id and d.matching_page_id == ^page.id)
     )
   end
 
-  defp ask_about_duplicate(page, other, share) do
-    case duplicate_flag_for_pair(page, other) do
-      nil -> insert_duplicate_flag(page, other, share)
-      %DuplicateFlag{decision: "keep"} -> :ok
-      %DuplicateFlag{decision: "exclude"} = flag -> reopen_duplicate_flag(flag)
-      %DuplicateFlag{} -> :ok
-    end
+  defp ask_without_own_flag(_scan, _page, _other, nil, nil), do: :ok
+
+  defp ask_without_own_flag(_scan, page, other, nil, share),
+    do: insert_duplicate_flag(page, other, share)
+
+  defp ask_without_own_flag(_scan, _page, _other, %DuplicateFlag{decision: "keep"}, _share),
+    do: :ok
+
+  defp ask_without_own_flag(%Scan{status: status}, page, other, %DuplicateFlag{} = reverse, share)
+       when status in @posted_statuses do
+    move_question_to_page(page, other, reverse, share)
   end
+
+  defp ask_without_own_flag(
+         _scan,
+         %Page{scan_id: page_scan_id} = page,
+         %Page{scan_id: other_scan_id} = other,
+         %DuplicateFlag{} = reverse,
+         share
+       )
+       when other_scan_id != page_scan_id do
+    move_question_to_page(page, other, reverse, share)
+  end
+
+  defp ask_without_own_flag(
+         _scan,
+         _page,
+         _other,
+         %DuplicateFlag{decision: "exclude"} = reverse,
+         _share
+       ),
+       do: reopen_duplicate_flag(reverse)
+
+  defp ask_without_own_flag(_scan, _page, _other, %DuplicateFlag{}, _share), do: :ok
+
+  defp move_question_to_page(page, other, reverse, share) do
+    delete_open_flag(reverse)
+    insert_duplicate_flag(page, other, share || reverse.match_share)
+  end
+
+  # Only an admin may record Keep, so an open question that moves is deleted. A
+  # Keep written here would let the other page be included later unasked.
+  defp delete_open_flag(%DuplicateFlag{decision: nil} = flag), do: Repo.delete!(flag)
+  defp delete_open_flag(%DuplicateFlag{}), do: :ok
 
   defp reopen_duplicate_flag(%DuplicateFlag{id: id}) do
     Repo.update_all(
@@ -1895,9 +1938,29 @@ defmodule Chathams.Ledger do
   end
 
   defp duplicate_match_share(earlier, current, minimum, required_share) do
+    case match_share_at_least(earlier, current, minimum) do
+      share when is_integer(share) and share >= required_share -> share
+      _ -> nil
+    end
+  end
+
+  # An inclusion takes the higher of the two directions, so a shorter page
+  # whose boxes all appear on a longer one still matches it.
+  defp pair_match_share(earlier, current, minimum, required_share) do
+    shares = [
+      duplicate_match_share(earlier, current, minimum, required_share),
+      duplicate_match_share(current, earlier, minimum, required_share)
+    ]
+
+    case Enum.reject(shares, &is_nil/1) do
+      [] -> nil
+      shares -> Enum.max(shares)
+    end
+  end
+
+  defp match_share_at_least(earlier, current, minimum) do
     if earlier != [] and length(earlier) >= minimum do
-      share = match_share(earlier, current)
-      if share >= required_share, do: share
+      match_share(earlier, current)
     end
   end
 
@@ -2424,9 +2487,39 @@ defmodule Chathams.Ledger do
     end
   end
 
+  # Keep says the two pages differ, which settles the pair in both directions.
+  # An open flag on the other page could not be decided once its scan is posted.
+  # Exclude settles only this page, so the other page's flag stays as it is.
   defp set_duplicate_decision(%DuplicateFlag{} = duplicate, decision) do
-    Repo.update(DuplicateFlag.changeset(duplicate, %{decision: decision}))
+    case Repo.update(DuplicateFlag.changeset(duplicate, %{decision: decision})) do
+      {:ok, flag} ->
+        close_reverse_open_flags(flag)
+        {:ok, flag}
+
+      error ->
+        error
+    end
   end
+
+  defp close_reverse_open_flags(%DuplicateFlag{
+         decision: "keep",
+         page_id: page_id,
+         matching_page_id: matching_id
+       }) do
+    Repo.update_all(
+      from(d in DuplicateFlag,
+        where:
+          is_nil(d.decision) and
+            ((d.page_id == ^page_id and d.matching_page_id == ^matching_id) or
+               (d.page_id == ^matching_id and d.matching_page_id == ^page_id))
+      ),
+      set: [decision: "keep", updated_at: now()]
+    )
+
+    :ok
+  end
+
+  defp close_reverse_open_flags(%DuplicateFlag{}), do: :ok
 
   defp release_duplicate_page(_scan, %Page{excluded_at: nil} = page, _opts), do: {:ok, page}
 

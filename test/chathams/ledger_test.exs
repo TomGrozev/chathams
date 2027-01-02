@@ -1866,6 +1866,207 @@ defmodule Chathams.LedgerTest do
       assert Repo.get!(Chathams.Ledger.DuplicateFlag, duplicate.id).decision == "keep"
     end
 
+    test "asks on the included page when the pair's flag belongs to the other page" do
+      staff = staff_fixture()
+      reads = [page(1, [printed_row(1, staff.sid, boxes: three_price_boxes())])]
+
+      assert {:ok, first} = Ledger.ingest_scan(scan_with(reads, %{original_file_name: "a.pdf"}))
+      assert {:ok, second} = Ledger.ingest_scan(scan_with(reads, %{original_file_name: "b.pdf"}))
+      [%{page: page_a}] = Ledger.list_review_pages(first)
+      assert [%Flag{duplicate: duplicate, page: page_b}] = Ledger.list_flags(second)
+      assert {:ok, _flag} = Ledger.decide_duplicate(second, duplicate, :exclude)
+      assert {:ok, first_posted} = Ledger.post_scan(first)
+      assert {:ok, second_posted} = Ledger.post_scan(second)
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("6.00"))
+
+      assert {:ok, _excluded} = Ledger.exclude_page(first_posted, page_a, :blank_page)
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("0.00"))
+
+      assert {:ok, %Page{excluded_at: nil}} =
+               Ledger.include_page(second_posted, Repo.get!(Page, page_b.id))
+
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("6.00"))
+
+      assert {:error, {:blocked, [{:undecided_duplicate, flag}]}} =
+               Ledger.include_page(first_posted, Repo.get!(Page, page_a.id))
+
+      assert flag.page_id == page_a.id
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("6.00"))
+
+      assert {:ok, _flag} = Ledger.decide_duplicate(first_posted, flag, :keep)
+      assert Ledger.list_flags(second_posted) == []
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("6.00"))
+
+      assert {:ok, %Page{excluded_at: nil}} =
+               Ledger.include_page(first_posted, Repo.get!(Page, page_a.id))
+
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("12.00"))
+    end
+
+    test "asks on the included page of a posted scan when the pair's flag is open on the other page" do
+      staff = staff_fixture()
+      row = printed_row(1, staff.sid, boxes: three_price_boxes())
+      assert {:ok, scan} = Ledger.ingest_scan(scan_with([page(1, [row]), page(2, [row])]))
+      assert [%Flag{page: page_two}] = Ledger.list_flags(scan)
+      assert page_two.number == 2
+      page_one = Enum.find(Scans.get_scan_with_pages!(scan.id).pages, &(&1.number == 1))
+      assert {:ok, excluded} = Ledger.exclude_page(scan, page_one, :duplicate)
+      assert {:ok, posted} = Ledger.post_scan(scan)
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("6.00"))
+
+      assert {:error, {:blocked, [{:undecided_duplicate, flag}]}} =
+               Ledger.include_page(posted, excluded)
+
+      assert flag.page_id == page_one.id
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("6.00"))
+
+      assert {:ok, %{page: %Page{excluded_at: nil}}} =
+               Ledger.decide_duplicate(posted, flag, :keep)
+
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("12.00"))
+      assert Ledger.list_flags(posted) == []
+    end
+
+    test "moving the question to the included page records no Keep on the other page" do
+      staff = staff_fixture()
+      row = printed_row(1, staff.sid, boxes: three_price_boxes())
+      assert {:ok, scan} = Ledger.ingest_scan(scan_with([page(1, [row]), page(2, [row])]))
+      assert [%Flag{page: page_two}] = Ledger.list_flags(scan)
+      page_one = Enum.find(Scans.get_scan_with_pages!(scan.id).pages, &(&1.number == 1))
+      assert {:ok, page_one} = Ledger.exclude_page(scan, page_one, :duplicate)
+      assert {:ok, posted} = Ledger.post_scan(scan)
+      assert {:error, {:blocked, _blockers}} = Ledger.include_page(posted, page_one)
+
+      assert {:ok, page_two} = Ledger.exclude_page(posted, page_two, :blank_page)
+      assert {:ok, %Page{excluded_at: nil}} = Ledger.include_page(posted, page_one)
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("6.00"))
+
+      assert {:error, {:blocked, [{:undecided_duplicate, flag}]}} =
+               Ledger.include_page(posted, page_two)
+
+      assert flag.page_id == page_two.id
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("6.00"))
+
+      assert {:ok, _flag} = Ledger.decide_duplicate(posted, flag, :keep)
+      assert {:ok, _page} = Ledger.include_page(posted, Repo.get!(Page, page_two.id))
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("12.00"))
+    end
+
+    test "reopens an Exclude on inclusion even when the match share has dropped" do
+      staff = staff_fixture()
+      reads = [page(1, [printed_row(1, staff.sid, boxes: three_price_boxes())])]
+
+      assert {:ok, first} = Ledger.ingest_scan(scan_with(reads, %{original_file_name: "a.pdf"}))
+      assert {:ok, second} = Ledger.ingest_scan(scan_with(reads, %{original_file_name: "b.pdf"}))
+      assert [%Flag{duplicate: duplicate, page: page}] = Ledger.list_flags(second)
+      assert {:ok, _} = Ledger.decide_duplicate(second, duplicate, :exclude)
+
+      [%{rows: [%{boxes: boxes}]}] = Ledger.list_review_pages(first)
+      third_box = Enum.find(boxes, &(&1.number == 3))
+      assert {:ok, _box} = Ledger.save_box_amount(first, third_box, "4.00")
+      assert {:ok, _first_posted} = Ledger.post_scan(first)
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("7.00"))
+
+      assert {:ok, %Page{excluded_at: nil}} =
+               Ledger.include_page(second, Repo.get!(Page, page.id))
+
+      assert [%Flag{duplicate: reopened}] = Ledger.list_flags(second)
+      assert reopened.id == duplicate.id
+      assert reopened.decision == nil
+
+      assert {:error, {:blocked, [{:undecided_duplicate, %{id: reopened_id}}]}} =
+               Ledger.post_scan(second)
+
+      assert reopened_id == duplicate.id
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("7.00"))
+
+      assert {:ok, _flag} = Ledger.decide_duplicate(second, reopened, :keep)
+      assert {:ok, _posted} = Ledger.post_scan(second)
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("13.00"))
+    end
+
+    test "reopens the included page's Exclude rather than the other page's Keep" do
+      staff = staff_fixture()
+      reads = [page(1, [printed_row(1, staff.sid, boxes: three_price_boxes())])]
+
+      assert {:ok, first} = Ledger.ingest_scan(scan_with(reads, %{original_file_name: "a.pdf"}))
+      assert {:ok, second} = Ledger.ingest_scan(scan_with(reads, %{original_file_name: "b.pdf"}))
+      assert [%Flag{duplicate: other_flag}] = Ledger.list_flags(second)
+      assert {:ok, _} = Ledger.decide_duplicate(second, other_flag, :keep)
+      assert {:ok, second_posted} = Ledger.post_scan(second)
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("6.00"))
+
+      [%{page: page_a}] = Ledger.list_review_pages(first)
+      assert {:error, {:blocked, [{:undecided_duplicate, own_flag}]}} = Ledger.post_scan(first)
+      assert own_flag.page_id == page_a.id
+      assert {:ok, _} = Ledger.decide_duplicate(first, own_flag, :exclude)
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("6.00"))
+
+      assert {:ok, %Page{excluded_at: nil}} =
+               Ledger.include_page(first, Repo.get!(Page, page_a.id))
+
+      assert [%Flag{duplicate: reopened}] = Ledger.list_flags(first)
+      assert reopened.id == own_flag.id
+
+      assert {:error, {:blocked, [{:undecided_duplicate, %{id: reopened_id}}]}} =
+               Ledger.post_scan(first)
+
+      assert reopened_id == own_flag.id
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("6.00"))
+      assert Ledger.list_flags(second_posted) == []
+
+      assert {:ok, _flag} = Ledger.decide_duplicate(first, reopened, :keep)
+      assert {:ok, _posted} = Ledger.post_scan(first)
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("12.00"))
+    end
+
+    test "asks on inclusion when the included page's own boxes cover the other page" do
+      staff = staff_fixture()
+
+      short =
+        page(1, [
+          printed_row(1, staff.sid, boxes: three_price_boxes())
+        ])
+
+      long =
+        page(1, [
+          printed_row(1, staff.sid,
+            boxes:
+              three_price_boxes() ++
+                [price_box(4, "4.00"), price_box(5, "5.00"), price_box(6, "6.00")]
+          )
+        ])
+
+      assert {:ok, short_scan} =
+               Ledger.ingest_scan(scan_with([short], %{original_file_name: "short.pdf"}))
+
+      [%{page: short_page}] = Ledger.list_review_pages(short_scan)
+      assert {:ok, _excluded} = Ledger.exclude_page(short_scan, short_page, :blank_page)
+      assert {:ok, short_posted} = Ledger.post_scan(short_scan)
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("0.00"))
+
+      assert {:ok, long_scan} =
+               Ledger.ingest_scan(scan_with([long], %{original_file_name: "long.pdf"}))
+
+      assert Ledger.list_flags(long_scan) == []
+      assert {:ok, long_posted} = Ledger.post_scan(long_scan)
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("21.00"))
+
+      assert {:error, {:blocked, [{:undecided_duplicate, flag}]}} =
+               Ledger.include_page(short_posted, Repo.get!(Page, short_page.id))
+
+      assert flag.page_id == short_page.id
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("21.00"))
+
+      assert {:ok, _flag} = Ledger.decide_duplicate(short_posted, flag, :keep)
+      assert Ledger.list_flags(long_posted) == []
+
+      assert {:ok, %Page{excluded_at: nil}} =
+               Ledger.include_page(short_posted, Repo.get!(Page, short_page.id))
+
+      assert Decimal.equal?(Ledger.balance(staff), Decimal.new("27.00"))
+    end
+
     test "keeps boxes and rows read-only on a page excluded after Post" do
       staff = staff_fixture()
       other = staff_fixture()
