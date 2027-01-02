@@ -168,6 +168,23 @@ defmodule Chathams.Ledger do
   """
   @type include_error :: decision_error() | {:blocked, [blocker()]}
 
+  @typedoc """
+  Directory lookup results for one scan, keyed by sid.
+
+  A sid the scan needs but that is absent was not looked up, because an earlier
+  lookup failed. Treat it as unknown, never as `:not_found`.
+  """
+  @type directory_results :: %{String.t() => {:ok, Entry.t()} | {:error, term()}}
+
+  @typedoc """
+  Options for `ingest_scan/2`.
+
+    * `:directory_lookups` - the scan's results from `directory_lookups/1`,
+      resolved before the transaction opens. Resolved here before the
+      transaction when omitted.
+  """
+  @type ingest_opts :: [directory_lookups: directory_results()]
+
   @doc """
   Turns the page reads stored on `scan` into ledger records.
 
@@ -176,31 +193,66 @@ defmodule Chathams.Ledger do
   records, duplicate detection runs, and the scan stays in review.
 
   Call it once, after `Chathams.Scans` has stored the reading and before
-  review. It runs in one transaction.
+  review. Directory lookups are resolved before the transaction opens, so the
+  transaction makes no Directory call. It runs in one transaction.
   """
-  @spec ingest_scan(Scan.t()) :: {:ok, Scan.t()} | {:error, Ecto.Changeset.t()}
-  def ingest_scan(%Scan{} = scan) do
+  @spec ingest_scan(Scan.t(), ingest_opts()) :: {:ok, Scan.t()} | {:error, Ecto.Changeset.t()}
+  def ingest_scan(%Scan{} = scan, opts \\ []) do
+    directory = Keyword.get_lazy(opts, :directory_lookups, fn -> scan_directory(scan) end)
+
     Repo.transaction(fn ->
       case lock_scan(scan.id) do
         nil ->
           Repo.rollback(:not_found)
 
         %Scan{} = locked ->
-          ingest_locked_unless_posted(locked)
+          ingest_locked_unless_posted(locked, directory)
       end
     end)
   end
 
-  defp ingest_locked_unless_posted(locked) do
-    if posted?(locked) or ingested?(locked.id), do: locked, else: ingest_locked_scan(locked)
+  @doc """
+  Resolves the Directory lookups `ingest_scan/2` needs for `reads`.
+
+  `reads` holds the stored page read maps. Each distinct sid is looked up once.
+  After the first failure other than `:not_found` no further sid is looked up,
+  and the sids left out stay absent from the result so their rows remain for
+  manual review instead of counting as unused.
+  """
+  @spec directory_lookups([map()]) :: directory_results()
+  def directory_lookups(reads) when is_list(reads) do
+    threshold = Settings.get(:review_threshold)
+
+    reads
+    |> Enum.flat_map(&(&1["rows"] || []))
+    |> Enum.reduce_while(%{}, fn read, results ->
+      case lookup_read_directory(read, threshold, results) do
+        {:ok, results} -> {:cont, results}
+        {:error, results} -> {:halt, results}
+      end
+    end)
   end
 
-  defp ingest_locked_scan(scan) do
+  defp scan_directory(%Scan{} = scan) do
+    if posted?(scan) or ingested?(scan.id) do
+      %{}
+    else
+      scan |> scan_pages() |> Enum.map(& &1.read) |> directory_lookups()
+    end
+  end
+
+  defp ingest_locked_unless_posted(locked, directory) do
+    if posted?(locked) or ingested?(locked.id),
+      do: locked,
+      else: ingest_locked_scan(locked, directory)
+  end
+
+  defp ingest_locked_scan(scan, directory) do
     scan = Repo.preload(scan, pages: from(p in Page, order_by: p.number))
     threshold = Settings.get(:review_threshold)
 
     Enum.each(scan.pages, fn page ->
-      ingest_page!(page, threshold)
+      ingest_page!(page, threshold, directory)
     end)
 
     finish_ingest(scan)
@@ -215,11 +267,11 @@ defmodule Chathams.Ledger do
     )
   end
 
-  defp ingest_page!(page, threshold) do
+  defp ingest_page!(page, threshold, directory) do
     Enum.each(page.read["rows"] || [], fn read ->
       row = insert_row!(page, read)
       filled? = insert_boxes!(row, read["boxes"] || [])
-      auto_match_row(row, read, filled?, threshold)
+      auto_match_row(row, read, filled?, threshold, directory)
     end)
   end
 
@@ -239,6 +291,8 @@ defmodule Chathams.Ledger do
   """
   @spec ensure_ingested(Scan.t()) :: :ok | {:error, Ecto.Changeset.t()}
   def ensure_ingested(%Scan{} = scan) do
+    directory = scan_directory(scan)
+
     result =
       Repo.transaction(fn ->
         # Lock the scan so two review screens opening at once cannot both see
@@ -254,8 +308,8 @@ defmodule Chathams.Ledger do
 
           true ->
             # A caller's scan may carry an empty pages preload from before the
-            # reading landed; ingest_scan/1 reloads the pages itself.
-            ingest_locked(scan)
+            # reading landed; ingest reloads the pages itself.
+            ingest_locked(scan, directory)
         end
       end)
 
@@ -265,8 +319,8 @@ defmodule Chathams.Ledger do
     end
   end
 
-  defp ingest_locked(scan) do
-    case ingest_scan(scan) do
+  defp ingest_locked(scan, directory) do
+    case ingest_scan(scan, directory_lookups: directory) do
       {:ok, _scan} -> :ok
       {:error, changeset} -> Repo.rollback(changeset)
     end
@@ -782,8 +836,8 @@ defmodule Chathams.Ledger do
 
   # A reading stored before rows existed still has to pass review: Post turns
   # its reads into rows and flags first, so it can never post an unreviewed
-  defp post_in_review(locked, audit_context) do
-    locked = ingest_unreviewed!(locked)
+  defp post_in_review(locked, audit_context, directory) do
+    locked = ingest_unreviewed!(locked, directory)
     run_duplicate_detection(locked, {:posted_since, locked.uploaded_at})
 
     case post_blockers(locked) do
@@ -798,11 +852,11 @@ defmodule Chathams.Ledger do
   end
 
   # scan empty.
-  defp ingest_unreviewed!(%Scan{id: scan_id} = scan) do
+  defp ingest_unreviewed!(%Scan{id: scan_id} = scan, directory) do
     if ingested?(scan_id) do
       scan
     else
-      case ingest_scan(scan) do
+      case ingest_scan(scan, directory_lookups: directory) do
         {:ok, ingested} -> ingested
         {:error, reason} -> Repo.rollback(reason)
       end
@@ -825,6 +879,7 @@ defmodule Chathams.Ledger do
   @spec post_scan(Scan.t(), post_opts()) :: {:ok, Scan.t()} | {:error, post_error()}
   def post_scan(%Scan{} = scan, opts \\ []) do
     audit_context = Keyword.get(opts, :audit_context, AuditLog.system())
+    directory = scan_directory(scan)
 
     result =
       Repo.transaction(fn ->
@@ -832,7 +887,7 @@ defmodule Chathams.Ledger do
 
         case lock_scan(scan.id) do
           %Scan{status: "in_review"} = locked ->
-            post_in_review(locked, audit_context)
+            post_in_review(locked, audit_context, directory)
 
           %Scan{} = locked ->
             Repo.rollback({:not_in_review, locked})
@@ -1640,9 +1695,9 @@ defmodule Chathams.Ledger do
   defp box_schema("cash_paid_box"), do: CashPaidBoxRead
   defp box_schema("price_box"), do: Purchase
 
-  defp auto_match_row(_row, _read, false, _threshold), do: :ok
+  defp auto_match_row(_row, _read, false, _threshold, _directory), do: :ok
 
-  defp auto_match_row(%Row{kind: "printed"} = row, _read, true, _threshold) do
+  defp auto_match_row(%Row{kind: "printed"} = row, _read, true, _threshold, _directory) do
     if complete_sid?(row.sid) do
       case Repo.get(Staff, row.sid) do
         %Staff{} = staff -> update_row(row, %{staff_sid: staff.sid})
@@ -1653,25 +1708,105 @@ defmodule Chathams.Ledger do
     end
   end
 
-  defp auto_match_row(%Row{kind: "blank"} = row, read, true, threshold) do
+  defp auto_match_row(%Row{kind: "blank"} = row, read, true, threshold, directory) do
     if confident_cells?(read["cells"] || [], threshold) and complete_sid?(row.sid) and
-         no_look_alike?(row.sid) do
+         no_look_alike?(row.sid, directory) do
       case Repo.get(Staff, row.sid) do
         %Staff{} = staff -> update_row(row, %{staff_sid: staff.sid})
-        nil -> auto_match_from_directory(row)
+        nil -> auto_match_from_directory(row, directory)
       end
     else
       :ok
     end
   end
 
-  # A failed Directory lookup does not prove the other sid is unused, so only
+  # A sid missing from the resolved Directory results was not looked up after
+  # an earlier failure, which does not prove the other sid is unused. Only
   # `:not_found` clears a look-alike.
-  defp no_look_alike?(sid) do
+  defp no_look_alike?(sid, directory) do
     look_alikes = look_alike_sids(sid)
 
     not Repo.exists?(from(s in Staff, where: s.sid in ^look_alikes)) and
-      Enum.all?(look_alikes, &(Directory.lookup(&1) == {:error, :not_found}))
+      Enum.all?(look_alikes, &(Map.get(directory, &1) == {:error, :not_found}))
+  end
+
+  defp lookup_read_directory(read, threshold, results) do
+    if directory_read?(read, threshold) do
+      lookup_row_directory(read["sid"], results)
+    else
+      {:ok, results}
+    end
+  end
+
+  defp directory_read?(read, threshold) do
+    read["kind"] == "blank" and read_filled?(read) and complete_sid?(read["sid"]) and
+      confident_cells?(read["cells"] || [], threshold)
+  end
+
+  defp read_filled?(read) do
+    Enum.any?(read["boxes"] || [], fn box -> ingest_box_amount(box) != :empty end)
+  end
+
+  defp lookup_row_directory(sid, results) do
+    look_alikes = look_alike_sids(sid)
+
+    if Repo.exists?(from(s in Staff, where: s.sid in ^look_alikes)) do
+      {:ok, results}
+    else
+      resolve_look_alikes(sid, look_alikes, results)
+    end
+  end
+
+  defp resolve_look_alikes(sid, look_alikes, results) do
+    case lookup_look_alikes(look_alikes, results) do
+      {:ok, results} -> lookup_row_sid(sid, results)
+      {:found, results} -> {:ok, results}
+      {:error, results} -> {:error, results}
+    end
+  end
+
+  # A look-alike in the Directory leaves the row for review, so the row's own
+  # sid needs no lookup.
+  defp lookup_look_alikes(look_alikes, results) do
+    Enum.reduce_while(look_alikes, {:ok, results}, fn sid, {:ok, results} ->
+      case lookup_sid(sid, results) do
+        {:ok, {:ok, _entry}, results} -> {:halt, {:found, results}}
+        {:ok, {:error, :not_found}, results} -> {:cont, {:ok, results}}
+        {:error, results} -> {:halt, {:error, results}}
+      end
+    end)
+  end
+
+  defp lookup_row_sid(sid, results) do
+    case Repo.get(Staff, sid) do
+      %Staff{} -> {:ok, results}
+      nil -> lookup_row_self(sid, results)
+    end
+  end
+
+  defp lookup_row_self(sid, results) do
+    case lookup_sid(sid, results) do
+      {:ok, _result, results} -> {:ok, results}
+      {:error, results} -> {:error, results}
+    end
+  end
+
+  # Each distinct sid is looked up once for the scan, and the first failure
+  # other than `:not_found` stops every later lookup for the scan.
+  defp lookup_sid(sid, results) do
+    case Map.fetch(results, sid) do
+      {:ok, result} ->
+        {:ok, result, results}
+
+      :error ->
+        case Directory.lookup(sid) do
+          {:error, reason} = result when reason != :not_found ->
+            {:error, Map.put(results, sid, result)}
+
+          result ->
+            {:ok, result, Map.put(results, sid, result)}
+        end
+    end
   end
 
   # The line reader confidently reads a handwritten V as U, B as 6 and Z as 2.
@@ -1691,8 +1826,8 @@ defmodule Chathams.Ledger do
   defp written_as("2"), do: ["2", "Z"]
   defp written_as(char), do: [char]
 
-  defp auto_match_from_directory(row) do
-    with {:ok, entry} <- Directory.lookup(row.sid),
+  defp auto_match_from_directory(row, directory) do
+    with {:ok, {:ok, entry}} <- Map.fetch(directory, row.sid),
          {:ok, staff} <- import_entry(entry) do
       update_row(row, %{staff_sid: staff.sid})
     else

@@ -77,8 +77,15 @@ The full contract lives in `config/runtime.exs`; the non-obvious parts are:
   for both the Directory search and sign-in.
 - AD FS is optional as a group: leave `ADFS_ISSUER` unset for local password
   sign-in only, or set it with `ADFS_CLIENT_ID` and `ADFS_CLIENT_SECRET`.
-  `ADFS_SCOPES` defaults to `openid allatclaims`. The AD FS client's redirect
-  URI is `https://PHX_HOST/auth/adfs/callback`. A person whose configured sid
+  `ADFS_SCOPES` defaults to `openid email allatclaims`; grant the application
+  group the `openid`, `email` and `allatclaims` scopes. The AD FS client's
+  redirect URI is `https://PHX_HOST/auth/adfs/callback`. AD FS returns the code
+  in a cross-site form POST, so the state cookie is `SameSite=None` and must be
+  `Secure`: the proxy in front of the container must send
+  `x-forwarded-proto: https`. An AD FS user must have an `email` claim, because
+  Blank requires an email when it creates or refreshes a user; add an issuance
+  transform rule that issues the email claim from the `mail` attribute and
+  falls back to the UPN when `mail` is empty. A person whose configured sid
   claim matches a staff sid sees the staff portal at `/`; anyone else signed in
   sees that they are not set up as staff.
 - `MAIL_ADAPTER` defaults to `smtp`, which needs `SMTP_RELAY`. `SMTP_PORT`

@@ -430,6 +430,13 @@ defmodule Chathams.Scans do
   # those do not regain files. The row lock makes that decision against the
   # current status.
   defp store_reading(scan, pages, keys) do
+    # Directory lookups can be slow; resolve them before the transaction takes
+    # the scan lock, so the 15 s database deadline covers only database work.
+    directory =
+      pages
+      |> Enum.map(&page_read_map(scan, &1))
+      |> Ledger.directory_lookups()
+
     result =
       Repo.transaction(fn ->
         case lock_scan(scan.id) do
@@ -438,7 +445,7 @@ defmodule Chathams.Scans do
             :deleted
 
           %Scan{status: "reading"} = locked ->
-            store_pages(locked, pages)
+            store_pages(locked, pages, directory)
 
           %Scan{status: status} when status in ["in_review", "posted"] ->
             {:skipped, status}
@@ -606,7 +613,7 @@ defmodule Chathams.Scans do
 
   # The spec's order: page reads become rows, purchases and cash paid box reads,
   # duplicate detection runs, and only then the scan is in review.
-  defp store_pages(scan, pages) do
+  defp store_pages(scan, pages, directory) do
     Enum.each(pages, &insert_page(scan, &1))
 
     updated =
@@ -618,7 +625,7 @@ defmodule Chathams.Scans do
       )
       |> Repo.update!()
 
-    case Ledger.ingest_scan(updated) do
+    case Ledger.ingest_scan(updated, directory_lookups: directory) do
       {:ok, stored} -> {:stored, stored}
       {:error, reason} -> Repo.rollback(reason)
     end

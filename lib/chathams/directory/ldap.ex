@@ -134,24 +134,16 @@ defmodule Chathams.Directory.Ldap do
   end
 
   defp search_filter(query) do
-    value = query |> escape() |> charlist()
+    value = charlist(query)
 
+    # eldap builds the LDAP filter as ASN.1 terms, not as a filter string, so
+    # the value is an assertion value and the server never parses escapes in it.
     :eldap.or([
       :eldap.substrings(charlist(Directory.sid_attribute()), any: value),
       :eldap.substrings(~c"givenName", any: value),
       :eldap.substrings(~c"sn", any: value),
       :eldap.substrings(~c"displayName", any: value)
     ])
-  end
-
-  # RFC 4515 escaping for the characters that would change the filter.
-  defp escape(value) do
-    value
-    |> String.replace("\\", "\\5c")
-    |> String.replace("*", "\\2a")
-    |> String.replace("(", "\\28")
-    |> String.replace(")", "\\29")
-    |> String.replace(<<0>>, "\\00")
   end
 
   defp paged_search(handle, options, collected, cookie \\ nil) do

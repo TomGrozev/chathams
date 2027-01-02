@@ -103,13 +103,17 @@ if config_env() == :prod do
   # AD FS is optional as a group: leave ADFS_ISSUER unset to deploy with local
   # password sign-in only. When ADFS_ISSUER is set, ADFS_CLIENT_ID and
   # ADFS_CLIENT_SECRET are required. ADFS_SCOPES defaults to
-  # "openid allatclaims" (issue #13), which puts the sid claim in the ID token.
-  # The same sid attribute feeds the Directory and Blank's identity field, so
-  # Blank stores the sid claim as the user's external_id and
+  # "openid email allatclaims" (issue #13): allatclaims puts the sid claim in
+  # the ID token, and email is the claim Blank requires to create or refresh
+  # the user. The same sid attribute feeds the Directory and Blank's identity
+  # field, so Blank stores the sid claim as the user's external_id and
   # ChathamsWeb.StaffAuth matches it to a staff sid. The provider key :adfs is
   # the provider ChathamsWeb.StaffAuth reads. AD FS advertises no PKCE methods,
-  # so the override turns S256 on. The callback accepts form_post as well as
-  # the default query response.
+  # so the override turns S256 on. Because POST is a callback method and AD FS
+  # advertises form_post, ueberauth_oidcc returns the code in a cross-site
+  # form POST; the state cookie must therefore be SameSite=None so the browser
+  # sends it on that POST. It is Secure when the endpoint sees https, which
+  # depends on the proxy sending x-forwarded-proto: https (see README.md).
   case System.get_env("ADFS_ISSUER") do
     blank when blank in [nil, ""] ->
       :ok
@@ -138,9 +142,10 @@ if config_env() == :prod do
              client_id: required_env.("ADFS_CLIENT_ID"),
              client_secret: required_env.("ADFS_CLIENT_SECRET"),
              scopes:
-               optional_env.("ADFS_SCOPES", "openid allatclaims")
+               optional_env.("ADFS_SCOPES", "openid email allatclaims")
                |> String.split(~r/\s+/, trim: true),
-             callback_methods: ["GET", "POST"]}
+             callback_methods: ["GET", "POST"],
+             session_same_site: "None"}
         ]
   end
 

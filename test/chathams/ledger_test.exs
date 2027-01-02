@@ -11,6 +11,36 @@ defmodule Chathams.LedgerTest.PartlyUnavailableDirectory do
   def lookup(_sid), do: {:error, :unavailable}
 end
 
+defmodule Chathams.LedgerTest.RecordingDirectory do
+  @behaviour Chathams.Directory
+
+  alias Chathams.Directory.InMemory
+
+  @impl true
+  defdelegate search(query), to: InMemory
+
+  @impl true
+  def lookup(sid) do
+    send(self(), {:directory_lookup, sid, Chathams.Repo.in_transaction?()})
+    InMemory.lookup(sid)
+  end
+end
+
+defmodule Chathams.LedgerTest.UnavailableDirectory do
+  @behaviour Chathams.Directory
+
+  alias Chathams.Directory.InMemory
+
+  @impl true
+  defdelegate search(query), to: InMemory
+
+  @impl true
+  def lookup(sid) do
+    send(self(), {:directory_lookup, sid, Chathams.Repo.in_transaction?()})
+    {:error, :unavailable}
+  end
+end
+
 defmodule Chathams.LedgerTest do
   # Not async: the Directory test adapter is a named process and the DB sandbox
   # is shared.
@@ -205,6 +235,75 @@ defmodule Chathams.LedgerTest do
 
       assert {:ok, scan} = Ledger.ingest_scan(scan_with(reads))
       assert [%Flag{kind: :handwritten_sid}] = Ledger.list_flags(scan)
+    end
+
+    test "stops Directory lookups after the first failure and leaves the remaining rows for review" do
+      use_directory_adapter(Chathams.LedgerTest.UnavailableDirectory)
+
+      reads = [
+        page(1, [
+          present_row(1, "ABU0001", boxes: [price_box(1, "2.00")]),
+          present_row(2, "CDU0002", boxes: [price_box(1, "3.00")]),
+          present_row(3, "EFU0003", boxes: [price_box(1, "4.00")])
+        ])
+      ]
+
+      assert {:ok, scan} = Ledger.ingest_scan(scan_with(reads))
+      assert_receive {:directory_lookup, "ABV0001", false}
+      refute_receive {:directory_lookup, _sid, _in_transaction?}, 0
+
+      assert [
+               %Flag{kind: :handwritten_sid, read_value: "ABU0001"},
+               %Flag{kind: :handwritten_sid, read_value: "CDU0002"},
+               %Flag{kind: :handwritten_sid, read_value: "EFU0003"}
+             ] = Ledger.list_flags(scan)
+    end
+
+    test "looks each distinct Directory sid up once per scan" do
+      use_directory_adapter(Chathams.LedgerTest.RecordingDirectory)
+
+      reads = [
+        page(1, [
+          present_row(1, "ABU0001", boxes: [price_box(1, "2.00")]),
+          present_row(2, "ABU0001", boxes: [price_box(1, "3.00")])
+        ])
+      ]
+
+      assert {:ok, _scan} = Ledger.ingest_scan(scan_with(reads))
+
+      assert directory_lookups() == [
+               {"ABV0001", false},
+               {"ABU0001", false}
+             ]
+    end
+
+    test "resolves Directory lookups before opening the ingest transaction" do
+      use_directory_adapter(Chathams.LedgerTest.RecordingDirectory)
+      entry_fixture(%{sid: "ABU0001"})
+      scan = scan_fixture(%{status: "reading"})
+
+      :ok =
+        Scans.record_reading(scan, [
+          page(1, [present_row(1, "ABU0001", boxes: [price_box(1, "2.00")])])
+        ])
+
+      assert lookups_outside_transaction?()
+
+      scan = Scans.get_scan_with_pages!(scan.id)
+      forget_ingest!(scan.id)
+
+      assert :ok = Ledger.ensure_ingested(scan)
+      assert lookups_outside_transaction?()
+
+      forget_ingest!(scan.id)
+
+      assert {:ok, _scan} = Ledger.ingest_scan(scan)
+      assert lookups_outside_transaction?()
+
+      forget_ingest!(scan.id)
+
+      assert {:ok, _posted} = Ledger.post_scan(scan)
+      assert lookups_outside_transaction?()
     end
 
     test "matches a handwritten sid whose look-alike belongs to nobody" do
@@ -2401,6 +2500,45 @@ defmodule Chathams.LedgerTest do
 
   defp amounts(records),
     do: Enum.map(records, &(&1.amount |> Decimal.round(2) |> Decimal.to_string(:normal)))
+
+  defp use_directory_adapter(adapter) do
+    config = Application.fetch_env!(:chathams, Chathams.Directory)
+    on_exit(fn -> Application.put_env(:chathams, Chathams.Directory, config) end)
+
+    Application.put_env(:chathams, Chathams.Directory, Keyword.put(config, :adapter, adapter))
+  end
+
+  defp lookups_outside_transaction? do
+    case directory_lookups() do
+      [_ | _] = lookups ->
+        Enum.all?(lookups, fn {_sid, in_transaction?} -> not in_transaction? end)
+
+      [] ->
+        false
+    end
+  end
+
+  defp directory_lookups(acc \\ []) do
+    receive do
+      {:directory_lookup, sid, in_transaction?} ->
+        directory_lookups([{sid, in_transaction?} | acc])
+    after
+      0 -> Enum.reverse(acc)
+    end
+  end
+
+  defp forget_ingest!(scan_id) do
+    rows =
+      "select r.id from scan_rows r join scan_pages p on p.id = r.page_id where p.scan_id = $1"
+
+    Repo.query!("delete from purchases where row_id in (#{rows})", [scan_id])
+    Repo.query!("delete from cash_paid_box_reads where row_id in (#{rows})", [scan_id])
+
+    Repo.query!(
+      "delete from scan_rows where page_id in (select id from scan_pages where scan_id = $1)",
+      [scan_id]
+    )
+  end
 
   ## Page read helpers
 
