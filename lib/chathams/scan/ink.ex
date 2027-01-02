@@ -234,6 +234,6 @@ defmodule Chathams.Scan.Ink do
 
   defp decimal?(component, tallest) do
     tallest > 0 and component.height_px <= 0.35 * tallest and
-      component.width_px <= 0.35 * tallest and component.area_px < 70
+      component.width_px <= 0.35 * tallest
   end
 end

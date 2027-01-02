@@ -111,7 +111,10 @@ defmodule Chathams.Scan.LineReader do
 
   defp probs(net, blob) do
     input = Mat.from_binary_by_shape(blob, :f32, {1, 3, @img_height, @max_width})
-    Net.setInput(net, input)
+
+    # setInput returns the Net or an error; matching the Net raises on error
+    # instead of forwarding the input left by the previous crop.
+    %Net{} = Net.setInput(net, input)
 
     # The returned Mat aliases the net's output buffer, which the next forward
     # overwrites; to_binary copies it out. The input Mat must stay referenced
@@ -130,11 +133,13 @@ defmodule Chathams.Scan.LineReader do
         emit(model, k, score, state)
       end)
 
+    # Trim only the ends: an interior space from the unrestricted decode must
+    # keep the two reads different.
     text =
       chars
       |> Enum.reverse()
       |> IO.iodata_to_binary()
-      |> String.replace(~r/\s+/u, "")
+      |> String.trim()
 
     score = if scores == [], do: nil, else: Enum.min(scores)
     {text, score}
