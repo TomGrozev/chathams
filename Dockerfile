@@ -4,11 +4,7 @@
 FROM hexpm/elixir:1.20.3-erlang-28.5.0.5-debian-bookworm-20260824-slim AS build
 
 ENV LANG=C.UTF-8 \
-    MIX_ENV=prod \
-    # CPU-only XLA. EXLA_CPU_ONLY stops the NIF looking for nvcc; XLA_TARGET
-    # picks the precompiled CPU build of the XLA extension.
-    XLA_TARGET=cpu \
-    EXLA_CPU_ONLY=1
+    MIX_ENV=prod
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
@@ -25,13 +21,6 @@ RUN mix deps.get --only prod
 COPY . .
 
 RUN mix deps.compile
-
-# EXLA's priv entries are symlinks into deps/exla/cache when the build is not
-# embedded. A release would keep the links and point outside the image, so
-# copy the real files in before assembling.
-RUN cp -RL _build/prod/lib/exla/priv _build/prod/lib/exla/priv.embedded \
-  && rm -rf _build/prod/lib/exla/priv \
-  && mv _build/prod/lib/exla/priv.embedded _build/prod/lib/exla/priv
 
 RUN mix compile && mix assets.deploy && mix release
 

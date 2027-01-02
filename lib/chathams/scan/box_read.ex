@@ -3,12 +3,14 @@ defmodule Chathams.Scan.BoxRead do
   One price box or cash paid box of a read row.
 
   `crop` is the box as scanned, an 8-bit greyscale PNG, for the review screen.
-  It is nil when the box held no ink; the page image still shows the box.
-  `amount` is the read amount, or nil when the box held no ink. `characters`
-  holds the recognised glyphs in x order, each with its class score; `score` is
-  the lowest of those scores. `cuts` holds the pixel columns inside the crop
-  where the cut search split joined glyphs, and is empty when the box was read
-  whole.
+  It is nil when the box held no ink; the page image still shows the box. An
+  inked box keeps its crop even when no valid amount was read.
+  `amount` is the read amount, or nil when the box held no ink or the line
+  reader did not read a valid amount. `characters` holds the characters of the
+  read text in order, each with the reading's score; `score` is the line
+  reader's lowest character score, or 0.0 when the reading is doubtful.
+  `cuts` is always empty: the line reader reads a box whole. The field stays
+  because the ledger and review screen still carry cuts.
 
   Deliberately holds no review state, confirmed amount or threshold decision.
   Those belong to the ledger, not the reader.
@@ -17,10 +19,9 @@ defmodule Chathams.Scan.BoxRead do
   @type kind :: :price_box | :cash_paid_box
 
   @typedoc """
-  One recognised glyph: its class, its top-1 score, and its left edge in pixels
-  of `crop`.
+  One character of the read text, with the reading's score.
   """
-  @type character :: %{char: String.t(), score: float(), x_px: non_neg_integer()}
+  @type character :: %{char: String.t(), score: float()}
 
   @type t :: %__MODULE__{
           kind: kind(),

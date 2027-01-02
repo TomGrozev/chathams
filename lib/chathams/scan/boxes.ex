@@ -14,7 +14,8 @@ defmodule Chathams.Scan.Boxes do
 
   @typedoc """
   One cut in pixels of the straightened page, with the box or cell it belongs
-  to.
+  to. `snapped?` is true when the cut came from a printed border contour and
+  false when it stayed on the template rectangle.
   """
   @type cut :: %{
           kind: :price_box | :cash_paid_box | :sid_cell,
@@ -22,8 +23,15 @@ defmodule Chathams.Scan.Boxes do
           x_px: non_neg_integer(),
           y_px: non_neg_integer(),
           width_px: pos_integer(),
-          height_px: pos_integer()
+          height_px: pos_integer(),
+          snapped?: boolean()
         }
+
+  # Real printed borders sit up to 1.70 mm off the template and grow up to
+  # 0.60 mm, so 2.6 mm covers both with 0.30 mm spare; a neighbouring border
+  # can only enter as a sliver that touches the search region edge and fails
+  # the size check.
+  @snap_margin_mm 2.6
 
   @doc """
   Returns the cuts for row `row` of the straightened page `image`.
@@ -42,7 +50,10 @@ defmodule Chathams.Scan.Boxes do
     threshold = Keyword.get(opts, :threshold, 230)
     mat = Evision.imdecode(image, Evision.Constant.cv_IMREAD_GRAYSCALE())
     {height, width} = Evision.Mat.shape(mat)
-    border = max(2, round(0.3 * width / template.page().width_mm))
+    page = template.page()
+    border = max(2, round(0.3 * width / page.width_mm))
+    margin_x = max(1, round(@snap_margin_mm * width / page.width_mm))
+    margin_y = max(1, round(@snap_margin_mm * height / page.height_mm))
 
     template.price_boxes(row)
     |> Enum.map(&{&1, :price_box, &1.box})
@@ -50,7 +61,7 @@ defmodule Chathams.Scan.Boxes do
     |> Kernel.++(Enum.map(template.sid_cells(row), &{&1, :sid_cell, &1.cell}))
     |> Enum.map(fn {rect, kind, number} ->
       expected = to_pixels(rect, template, width, height)
-      cut = snap(mat, expected, threshold, border)
+      cut = snap(mat, expected, threshold, border, margin: {margin_x, margin_y})
       Map.merge(cut, %{kind: kind, number: number})
     end)
   end
@@ -66,13 +77,13 @@ defmodule Chathams.Scan.Boxes do
     }
   end
 
-  defp snap(mat, expected, threshold, border) do
+  defp snap(mat, expected, threshold, border, opts) do
+    {margin_x, margin_y} = Keyword.fetch!(opts, :margin)
     {height, width} = Evision.Mat.shape(mat)
-    margin = 4
-    x = max(0, expected.x_px - margin)
-    y = max(0, expected.y_px - margin)
-    w = min(expected.width_px + 2 * margin, width - x)
-    h = min(expected.height_px + 2 * margin, height - y)
+    x = max(0, expected.x_px - margin_x)
+    y = max(0, expected.y_px - margin_y)
+    w = min(expected.width_px + 2 * margin_x, width - x)
+    h = min(expected.height_px + 2 * margin_y, height - y)
 
     region = Evision.Mat.roi(mat, {x, y, w, h})
 
@@ -88,14 +99,17 @@ defmodule Chathams.Scan.Boxes do
 
     contours
     |> Enum.map(&Evision.boundingRect/1)
+    |> Enum.reject(fn {bx, by, bw, bh} ->
+      bx == 0 or by == 0 or bx + bw >= w or by + bh >= h
+    end)
     |> Enum.map(fn {bx, by, bw, bh} ->
       %{x_px: x + bx, y_px: y + by, width_px: bw, height_px: bh}
     end)
     |> Enum.filter(&close_enough?(&1, expected))
     |> Enum.min_by(&distance(&1, expected), fn -> nil end)
     |> case do
-      nil -> expected
-      cut -> inset(cut, border)
+      nil -> Map.put(expected, :snapped?, false)
+      cut -> cut |> inset(border) |> Map.put(:snapped?, true)
     end
   end
 
@@ -110,9 +124,12 @@ defmodule Chathams.Scan.Boxes do
     }
   end
 
+  # A printed border contour is within about 0.3 mm of the template size; a
+  # printed name or QR module is smaller or larger than 80 to 120 percent of a
+  # sid cell, so the lower bound keeps those out.
   defp close_enough?(cut, expected) do
-    cut.width_px >= expected.width_px * 0.5 and cut.width_px <= expected.width_px * 1.2 and
-      cut.height_px >= expected.height_px * 0.5 and cut.height_px <= expected.height_px * 1.2
+    cut.width_px >= expected.width_px * 0.8 and cut.width_px <= expected.width_px * 1.2 and
+      cut.height_px >= expected.height_px * 0.8 and cut.height_px <= expected.height_px * 1.2
   end
 
   defp distance(a, b) do

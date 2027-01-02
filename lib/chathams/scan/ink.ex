@@ -1,19 +1,33 @@
 defmodule Chathams.Scan.Ink do
   @moduledoc """
-  Turns one box or cell crop into the ink components the CNN may read.
+  Turns one box or cell crop into the ink components the reader uses.
 
-  The crop is thresholded with Otsu. 8-connected components under 8 px and
-  components that touch the crop edge are dropped. A box with no component
-  left is empty. A component no higher and no wider than 0.35 of the tallest
-  glyph, with an area under 70 px, is marked as the decimal point.
+  The crop is thresholded with Otsu. 8-connected components under 8 px are
+  dropped. A component that touches the crop edge and lies wholly within the
+  border band is a printed border or a neighbour's stroke and is dropped. A
+  component that reaches past the border band is dropped and marks the read
+  `clipped?: true` when it spans at least 0.9 of the crop in one direction
+  and is at most 0.1 of the crop thick in the other, spans at least 0.9 of
+  the crop in both directions, or is no thicker on average than a printed
+  border stroke; the dropped ink holds a glyph joined to the border. Any other
+  edge component is a handwriting component clipped by the crop edge and is
+  kept with `clipped?: true`. A box with no component left is empty. A
+  component no higher and no wider than 0.35 of the tallest glyph, with an
+  area under 70 px and not clipped, is marked as the decimal point.
 
   Each component is returned as white ink on a black background, cropped to
-  its own bounding box, because that is what `Chathams.Scan.Cnn.preprocess/1`
-  expects.
+  its own bounding box.
 
   Deliberately does not recognise characters, choose cuts or score anything.
   It reports ink, not meaning.
   """
+
+  # The printed border is a few pixels thick at 300 dpi. An edge component no
+  # thicker on average than this is a border fragment; ink beyond the border
+  # band of the crop is a glyph joined to the border.
+  @stroke_thickness_px 2.5
+  @border_band_fraction 0.04
+  @interior_px 8
 
   @typedoc """
   One connected ink component, in pixels of the crop, with its ink image.
@@ -25,15 +39,17 @@ defmodule Chathams.Scan.Ink do
           width_px: pos_integer(),
           height_px: pos_integer(),
           area_px: pos_integer(),
-          decimal_point?: boolean()
+          decimal_point?: boolean(),
+          clipped?: boolean()
         }
 
   @type t :: %__MODULE__{
           empty?: boolean(),
-          components: [component()]
+          components: [component()],
+          clipped?: boolean()
         }
 
-  defstruct empty?: true, components: []
+  defstruct empty?: true, components: [], clipped?: false
 
   @doc """
   Reads the ink of one crop, an 8-bit greyscale image.
@@ -43,28 +59,96 @@ defmodule Chathams.Scan.Ink do
   """
   @spec read(crop :: binary()) :: t()
   def read(crop) when is_binary(crop) do
-    pixels = crop_pixels(crop)
-    {_height, width} = Nx.shape(pixels)
-    values = Nx.to_flat_list(pixels)
+    mat = Evision.imdecode(crop, Evision.Constant.cv_IMREAD_GRAYSCALE())
 
-    case otsu(values) do
-      nil ->
-        %__MODULE__{}
-
-      threshold ->
-        mask = values |> Enum.map(&(&1 <= threshold)) |> List.to_tuple()
-
-        components =
-          mask
-          |> components(width)
-          |> Enum.map(&measure(&1, mask, width))
-          |> Enum.reject(&(&1.area_px < 8 or &1.touches_edge?))
-          |> mark_decimal_points()
-          |> Enum.sort_by(&{&1.x_px, &1.y_px})
-          |> Enum.map(&Map.delete(&1, :touches_edge?))
-
-        %__MODULE__{empty?: components == [], components: components}
+    case Evision.minMaxLoc(mat) do
+      {tone, tone, _min_loc, _max_loc} -> %__MODULE__{}
+      _two_tones -> read_thresholded(mat)
     end
+  end
+
+  # A single-tone crop is a blank box: there is no threshold that splits it.
+  defp read_thresholded(mat) do
+    {crop_height, width} = Evision.Mat.shape(mat)
+
+    {_threshold, binary} =
+      Evision.threshold(
+        mat,
+        0,
+        255,
+        Evision.Constant.cv_THRESH_BINARY_INV() + Evision.Constant.cv_THRESH_OTSU()
+      )
+
+    {_count, labels, stats, _centroids} =
+      Evision.connectedComponentsWithStats(binary, connectivity: 8)
+
+    interior = interior_roi(labels, width, crop_height)
+
+    {components, dropped_clipped?} =
+      stats
+      |> Evision.Mat.to_binary()
+      |> stats_components(width, crop_height, interior)
+      |> Enum.reduce({[], false}, fn {label, component}, {kept, clipped?} ->
+        case keep(component, width, crop_height) do
+          {:keep, component} -> {[{label, component} | kept], clipped?}
+          {:drop, true} -> {kept, true}
+          {:drop, false} -> {kept, clipped?}
+        end
+      end)
+
+    components =
+      Enum.map(components, fn {label, component} ->
+        Map.put(component, :image, component_image(labels, label, component))
+      end)
+
+    clipped? = dropped_clipped? or Enum.any?(components, & &1.clipped?)
+
+    components =
+      components
+      |> mark_decimal_points()
+      |> Enum.sort_by(&{&1.x_px, &1.y_px})
+      |> Enum.map(&Map.drop(&1, [:touches_edge?, :interior_px]))
+
+    %__MODULE__{empty?: components == [], components: components, clipped?: clipped?}
+  end
+
+  # A component under 8 px is noise. An edge component is kept only when it is
+  # handwriting, not a border line or a neighbour's stroke; the kept edge
+  # component is marked clipped so the reader sends the box to review. A
+  # dropped edge component that reaches past the border band carries a glyph
+  # joined to the border, so it still marks the read clipped.
+  defp keep(%{area_px: area_px}, _width, _height) when area_px < 8, do: {:drop, false}
+
+  defp keep(%{touches_edge?: false} = component, _width, _height) do
+    {:keep, Map.put(component, :clipped?, false)}
+  end
+
+  defp keep(%{touches_edge?: true} = component, width, height) do
+    cond do
+      component.interior_px < @interior_px ->
+        {:drop, false}
+
+      edge_line?(component, width, height) ->
+        {:drop, true}
+
+      true ->
+        {:keep, Map.put(component, :clipped?, true)}
+    end
+  end
+
+  # A printed border or a neighbour's stroke spans nearly the whole crop in
+  # one direction, thin or framing the whole crop, or is no thicker than the
+  # printed border stroke (a segmented or broken border line); a clipped glyph
+  # is thicker than that.
+  defp edge_line?(component, width, height) do
+    wide? = component.width_px >= 0.9 * width
+    tall? = component.height_px >= 0.9 * height
+    thin? = component.width_px <= 0.1 * width or component.height_px <= 0.1 * height
+
+    stroke? =
+      component.area_px <= @stroke_thickness_px * max(component.width_px, component.height_px)
+
+    (wide? and tall?) or ((wide? or tall?) and thin?) or stroke?
   end
 
   # The tallest component of the read is the glyph height the decimal rule
@@ -74,164 +158,79 @@ defmodule Chathams.Scan.Ink do
     Enum.map(components, &Map.put(&1, :decimal_point?, decimal?(&1, tallest)))
   end
 
-  defp crop_pixels(crop) do
-    crop
-    |> Image.open!()
-    |> Image.to_nx!()
-    |> then(fn tensor ->
-      if Nx.rank(tensor) == 3, do: Nx.squeeze(tensor, axes: [2]), else: tensor
-    end)
+  # OpenCV labels the ink components in raster order and reports each bounding
+  # box and area in stats; label 0 is the background.
+  defp stats_components(stats, width, height, interior) do
+    <<_left::little-signed-32, _top::little-signed-32, _component_width::little-signed-32,
+      _component_height::little-signed-32, _area::little-signed-32, rest::binary>> = stats
+
+    decode_stats(rest, 1, {width, height}, interior, [])
   end
 
-  # Otsu's threshold over the 256-bin histogram, from prefix sums, so the cost
-  # does not grow with the crop area. Returns nil when the crop holds a single
-  # tone, which is a blank box.
-  defp otsu(values) do
-    counts =
-      Enum.reduce(values, List.to_tuple(List.duplicate(0, 256)), fn value, counts ->
-        put_elem(counts, value, elem(counts, value) + 1)
-      end)
+  defp decode_stats(<<>>, _label, _size, _interior, acc), do: Enum.reverse(acc)
 
-    total = length(values)
+  defp decode_stats(
+         <<left::little-signed-32, top::little-signed-32, component_width::little-signed-32,
+           component_height::little-signed-32, area::little-signed-32, rest::binary>>,
+         label,
+         {width, height},
+         interior,
+         acc
+       ) do
+    touches_edge? =
+      left == 0 or top == 0 or left + component_width == width or
+        top + component_height == height
 
-    {counts, sums} =
-      counts
-      |> Tuple.to_list()
-      |> Enum.with_index()
-      |> Enum.reduce({[], []}, fn {count, value}, {counts, sums} ->
-        {[count | counts], [count * value | sums]}
-      end)
-
-    prefix_count = counts |> Enum.reverse() |> Enum.scan(&+/2) |> List.to_tuple()
-    prefix_sum = sums |> Enum.reverse() |> Enum.scan(&+/2) |> List.to_tuple()
-
-    {best_threshold, _best_variance} =
-      Enum.reduce(0..254, {nil, -1.0}, fn threshold, best ->
-        otsu_step(threshold, best, prefix_count, prefix_sum, total)
-      end)
-
-    best_threshold
-  end
-
-  # A threshold with an empty side cannot split the histogram, so the best
-  # threshold so far stands.
-  defp otsu_step(threshold, {best, best_variance}, prefix_count, prefix_sum, total) do
-    background = elem(prefix_count, threshold)
-    foreground = total - background
-
-    if background == 0 or foreground == 0 do
-      {best, best_variance}
-    else
-      variance = between_group_variance(threshold, background, foreground, prefix_sum)
-
-      if variance > best_variance, do: {threshold, variance}, else: {best, best_variance}
-    end
-  end
-
-  defp between_group_variance(threshold, background, foreground, prefix_sum) do
-    sum_background = elem(prefix_sum, threshold)
-    mean_background = sum_background / background
-    mean_foreground = (elem(prefix_sum, 255) - sum_background) / foreground
-    background * foreground * (mean_background - mean_foreground) ** 2
-  end
-
-  defp components(mask, width) do
-    size = tuple_size(mask)
-
-    Enum.reduce(0..(size - 1), {MapSet.new(), []}, fn index, {seen, result} ->
-      cond do
-        not elem(mask, index) ->
-          {seen, result}
-
-        MapSet.member?(seen, index) ->
-          {seen, result}
-
-        true ->
-          {component, seen} = flood(index, mask, seen, width)
-          {seen, [component | result]}
-      end
-    end)
-    |> elem(1)
-  end
-
-  defp flood(start, mask, seen, width) do
-    height = div(tuple_size(mask), width)
-    do_flood(:queue.from_list([start]), mask, MapSet.put(seen, start), width, height, [])
-  end
-
-  defp do_flood(queue, mask, seen, width, height, acc) do
-    case :queue.out(queue) do
-      {:empty, _} ->
-        {acc, seen}
-
-      {{:value, index}, rest} ->
-        r = div(index, width)
-        c = rem(index, width)
-        neighbours = neighbours(r, c, width, height)
-        {rest, seen} = enqueue_neighbours(neighbours, rest, seen, mask)
-        do_flood(rest, mask, seen, width, height, [index | acc])
-    end
-  end
-
-  # The 8 neighbours of a pixel, as flat mask indexes, inside the crop.
-  defp neighbours(r, c, width, height) do
-    for dr <- -1..1, dc <- -1..1, {dr, dc} != {0, 0}, reduce: [] do
-      acc ->
-        nr = r + dr
-        nc = c + dc
-
-        if nr in 0..(height - 1) and nc in 0..(width - 1) do
-          [nr * width + nc | acc]
-        else
-          acc
-        end
-    end
-  end
-
-  defp enqueue_neighbours(neighbours, queue, seen, mask) do
-    Enum.reduce(neighbours, {queue, seen}, fn neighbour, {queue, seen} ->
-      if elem(mask, neighbour) and not MapSet.member?(seen, neighbour) do
-        {:queue.in(neighbour, queue), MapSet.put(seen, neighbour)}
-      else
-        {queue, seen}
-      end
-    end)
-  end
-
-  defp measure(pixels, mask, width) do
-    {rows, columns} =
-      pixels |> Enum.map(fn index -> {div(index, width), rem(index, width)} end) |> Enum.unzip()
-
-    {top, bottom} = {Enum.min(rows), Enum.max(rows)}
-    {left, right} = {Enum.min(columns), Enum.max(columns)}
-    height = bottom - top + 1
-    image_width = right - left + 1
-    membership = MapSet.new(pixels)
-
-    flat =
-      for r <- top..bottom, c <- left..right do
-        if MapSet.member?(membership, r * width + c), do: 255, else: 0
-      end
-
-    %{
-      image:
-        flat |> :binary.list_to_bin() |> Nx.from_binary(:u8) |> Nx.reshape({height, image_width}),
+    component = %{
+      image: nil,
       x_px: left,
       y_px: top,
-      width_px: image_width,
-      height_px: height,
-      area_px: length(pixels),
+      width_px: component_width,
+      height_px: component_height,
+      area_px: area,
       decimal_point?: false,
-      touches_edge?: touches_edge?(rows, columns, mask, width)
+      touches_edge?: touches_edge?,
+      interior_px: interior_px(touches_edge?, label, area, interior)
     }
+
+    decode_stats(rest, label + 1, {width, height}, interior, [{label, component} | acc])
   end
 
-  defp touches_edge?(rows, columns, mask, width) do
-    height = div(tuple_size(mask), width)
+  # The interior is the part of the crop past the border band, where a printed
+  # border or a neighbour's stroke cannot reach.
+  defp interior_roi(labels, width, height) do
+    band = max(2, round(@border_band_fraction * min(width, height)))
+    inner_width = width - 2 * (band + 1)
+    inner_height = height - 2 * (band + 1)
 
-    Enum.min(rows) == 0 or Enum.max(rows) == height - 1 or Enum.min(columns) == 0 or
-      Enum.max(columns) == width - 1
+    if inner_width > 0 and inner_height > 0 do
+      Evision.Mat.roi(labels, {band + 1, band + 1, inner_width, inner_height})
+    end
   end
+
+  defp interior_px(true, label, area_px, %Evision.Mat{} = interior) when area_px >= 8 do
+    interior
+    |> Evision.compare(label, Evision.Constant.cv_CMP_EQ())
+    |> Evision.countNonZero()
+  end
+
+  defp interior_px(_touches_edge?, _label, _area_px, _interior), do: 0
+
+  defp component_image(labels, label, component) do
+    labels
+    |> Evision.Mat.roi({
+      component.x_px,
+      component.y_px,
+      component.width_px,
+      component.height_px
+    })
+    |> Evision.compare(label, Evision.Constant.cv_CMP_EQ())
+    |> Evision.Mat.to_binary()
+    |> Nx.from_binary(:u8)
+    |> Nx.reshape({component.height_px, component.width_px})
+  end
+
+  defp decimal?(%{clipped?: true}, _tallest), do: false
 
   defp decimal?(component, tallest) do
     tallest > 0 and component.height_px <= 0.35 * tallest and

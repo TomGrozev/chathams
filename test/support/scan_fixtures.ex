@@ -22,6 +22,13 @@ defmodule Chathams.ScanFixtures do
     * `:specks` - places that get a 2 x 2 px component, under the 8 px rule.
     * `:edge_strokes` - places that get a stroke lying on the crop's left edge.
     * `:slashes` - places that get a diagonal stroke clear of every edge.
+    * `:offset_mm` - shifts box and cell borders, and the handwriting drawn in
+      them, by this many millimetres (or `{dx, dy}`). QR codes stay on the
+      template.
+    * `:clipped` - `%{place => text}` drawn right-aligned to the box border, so
+      the last glyph is clipped by the crop's right edge.
+    * `:thick_borders` - places whose printed border is drawn thick enough to
+      leave a border frame inside the snapped crop.
     * `:missing_marker` - an ArUco id to leave off the page.
     * `:skew` - rotation in degrees applied to the finished page.
     * `:unreadable_qr` - row numbers whose QR code is replaced by noise.
@@ -37,6 +44,7 @@ defmodule Chathams.ScanFixtures do
   @height round(210.0 * @scale)
   @border 176
   @stroke 3
+  @frame_stroke 5
   @marker_cell 19
   @marker_size 6 * @marker_cell
   @text_margin 10
@@ -53,14 +61,18 @@ defmodule Chathams.ScanFixtures do
     missing = Keyword.get(opts, :missing_marker)
     skew = Keyword.get(opts, :skew, 0.0)
     unreadable = Keyword.get(opts, :unreadable_qr, [])
+    offset = offset(Keyword.get(opts, :offset_mm, 0.0))
+    clipped = Keyword.get(opts, :clipped, %{})
+    thick = Keyword.get(opts, :thick_borders, [])
 
     page =
       blank_page()
       |> draw_markers(missing)
-      |> draw_rows(rows, unreadable)
-      |> draw_amounts(amounts)
-      |> draw_touching(touching)
-      |> draw_cells(rows, cells)
+      |> draw_rows(rows, unreadable, offset, thick)
+      |> draw_amounts(amounts, offset)
+      |> draw_touching(touching, offset)
+      |> draw_cells(rows, cells, offset)
+      |> draw_clipped(clipped, offset)
       |> draw_specks(Keyword.get(opts, :specks, []))
       |> draw_edge_strokes(Keyword.get(opts, :edge_strokes, []))
       |> draw_slashes(Keyword.get(opts, :slashes, []))
@@ -123,25 +135,30 @@ defmodule Chathams.ScanFixtures do
       bits |> Enum.at(row - 1) |> String.at(column - 1) == "1"
   end
 
-  defp draw_rows(page, rows, unreadable) do
+  defp draw_rows(page, rows, unreadable, offset, thick) do
     rows
     |> Enum.with_index(1)
-    |> Enum.reduce(page, fn {row, number}, page -> draw_row(page, row, number, unreadable) end)
+    |> Enum.reduce(page, fn {row, number}, page ->
+      draw_row(page, row, number, unreadable, offset, thick)
+    end)
   end
 
-  defp draw_row(page, row, number, unreadable) do
+  defp draw_row(page, row, number, unreadable, offset, thick) do
     page =
       Enum.reduce(
         Template.price_boxes(number) ++ Template.cash_paid_boxes(number),
         page,
         fn rect, page ->
-          border(page, rect)
+          stroke = if box_place(rect) in thick, do: @frame_stroke, else: @stroke
+          border(page, offset_rect(rect, offset), stroke)
         end
       )
 
     case row do
       :blank ->
-        Enum.reduce(Template.sid_cells(number), page, fn rect, page -> border(page, rect) end)
+        Enum.reduce(Template.sid_cells(number), page, fn rect, page ->
+          border(page, offset_rect(rect, offset))
+        end)
 
       {:printed, sid} ->
         if number in unreadable do
@@ -182,28 +199,36 @@ defmodule Chathams.ScanFixtures do
     paste(page, :binary.list_to_bin(pattern), w, h, x, y)
   end
 
-  defp draw_amounts(page, amounts) do
+  defp draw_amounts(page, amounts, offset) do
     Enum.reduce(amounts, page, fn {place, text}, page ->
-      draw_text(page, box_rect(place), text, 0)
+      draw_text(page, offset_rect(box_rect(place), offset), text, 0)
     end)
   end
 
-  defp draw_touching(page, touching) do
+  defp draw_touching(page, touching, offset) do
     Enum.reduce(touching, page, fn {place, text}, page ->
-      draw_text(page, box_rect(place), text, 2)
+      draw_text(page, offset_rect(box_rect(place), offset), text, 2)
+    end)
+  end
+
+  defp draw_clipped(page, clipped, offset) do
+    Enum.reduce(clipped, page, fn {place, text}, page ->
+      draw_text(page, offset_rect(box_rect(place), offset), text, 0, :right)
     end)
   end
 
   # Lays `text` out left to right, scaled so the whole line stays inside the
-  # printed box. Equal slots would not do: the raw EMNIST glyphs are sideways,
-  # so a 1 is more than twice as wide as it is tall and would spill out of its
-  # slot and past the border, where the reader's inset cut drops it.
+  # printed box. Equal slots would not do: glyph ink widths vary, so a wide
+  # glyph beside a narrow one would spill out of an equal slot and past the
+  # border, where the reader's inset cut drops it.
   #
   # `gap` is the space between glyphs; a non-zero gap also gets a two-pixel
   # bridge, so neighbouring glyphs are one component. A decimal point between
   # two glyphs keeps them apart: the pair either side of the dot is not
   # neighbourly and gets no bridge across it.
-  defp draw_text(page, rect, text, gap) do
+  defp draw_text(page, rect, text, gap), do: draw_text(page, rect, text, gap, :centre)
+
+  defp draw_text(page, rect, text, gap, align) do
     {x, y, w, h} = rect_px(rect)
     specs = specs(text)
     separation = if gap > 0, do: gap, else: @glyph_gap
@@ -211,7 +236,7 @@ defmodule Chathams.ScanFixtures do
     widths = Enum.map(specs, &spec_width(&1, height))
     total = Enum.sum(widths) + separation * (length(specs) - 1)
     top = y + div(h - height, 2)
-    left = x + div(w - total, 2)
+    left = text_left(align, x, w, total)
 
     {page, spans, _left} =
       Enum.zip(specs, widths)
@@ -296,22 +321,26 @@ defmodule Chathams.ScanFixtures do
   defp spec_width(:dot, _height), do: @dot_size
   defp spec_width({:glyph, char}, height), do: max(1, round(ratio(char) * height))
 
-  defp draw_cells(page, rows, cells) do
+  defp draw_cells(page, rows, cells, offset) do
     rows
     |> Enum.with_index(1)
-    |> Enum.reduce(page, fn {row, number}, page -> draw_row_cells(page, row, number, cells) end)
+    |> Enum.reduce(page, fn {row, number}, page ->
+      draw_row_cells(page, row, number, cells, offset)
+    end)
   end
 
-  defp draw_row_cells(page, :blank, number, cells) do
+  defp draw_row_cells(page, :blank, number, cells, offset) do
     cells
     |> Enum.filter(fn {{cell_row, _cell}, _char} -> cell_row == number end)
-    |> Enum.reduce(page, fn {{_row, cell}, char}, page -> draw_cell(page, number, cell, char) end)
+    |> Enum.reduce(page, fn {{_row, cell}, char}, page ->
+      draw_cell(page, number, cell, char, offset)
+    end)
   end
 
-  defp draw_row_cells(page, _row, _number, _cells), do: page
+  defp draw_row_cells(page, _row, _number, _cells, _offset), do: page
 
-  defp draw_cell(page, number, cell, char) do
-    rect = Enum.at(Template.sid_cells(number), cell - 1)
+  defp draw_cell(page, number, cell, char, offset) do
+    rect = Enum.at(Template.sid_cells(number), cell - 1) |> offset_rect(offset)
     {x, y, w, h} = rect_px(rect)
 
     height = fitted_height([{:glyph, char}], w - 2 * @text_margin, round(h * 0.65), @glyph_gap)
@@ -359,6 +388,15 @@ defmodule Chathams.ScanFixtures do
   defp box_rect({row, :cash, box}), do: Enum.at(Template.cash_paid_boxes(row), box - 1)
   defp box_rect({row, box}), do: Enum.at(Template.price_boxes(row), box - 1)
 
+  defp text_left(:right, x, w, total), do: x + w - total + 4
+  defp text_left(:centre, x, w, total), do: x + div(w - total, 2)
+
+  defp offset({_dx, _dy} = offset), do: offset
+  defp offset(mm) when is_number(mm), do: {mm, mm}
+
+  defp offset_rect(rect, {dx, dy}) when dx == 0 and dy == 0, do: rect
+  defp offset_rect(rect, {dx, dy}), do: %{rect | x_mm: rect.x_mm + dx, y_mm: rect.y_mm + dy}
+
   defp specs(text) do
     text
     |> String.graphemes()
@@ -370,9 +408,9 @@ defmodule Chathams.ScanFixtures do
 
   # One EMNIST test glyph as black ink on white, resized to `height`.
   #
-  # The glyph is drawn as the fixture stores it: the network trained on those
-  # same bytes, so an EMNIST transpose here would put every digit on its side
-  # relative to what it learned.
+  # `EmnistFixtures.glyphs/1` returns the glyph upright, which is the
+  # orientation the fixture drawings use, so it is drawn without another
+  # transpose.
   defp glyph(char, height) do
     {ink, source_rows, source_columns} = glyph_ink(char)
     width = max(1, round(source_columns * height / source_rows))
@@ -440,18 +478,22 @@ defmodule Chathams.ScanFixtures do
      Enum.max(columns) - Enum.min(columns) + 1}
   end
 
-  defp border(page, rect) do
+  defp box_place(%{kind: :cash_paid_box} = rect), do: {rect.row, :cash, rect.box}
+  defp box_place(rect), do: {rect.row, rect.box}
+
+  defp border(page, rect, stroke \\ @stroke) do
     {x, y, w, h} = rect_px(rect)
 
     edges = [
-      {x, y, w, @stroke},
-      {x, y + h - @stroke, w, @stroke},
-      {x, y, @stroke, h},
-      {x + w - @stroke, y, @stroke, h}
+      {x, y, w, stroke},
+      {x, y + h - stroke, w, stroke},
+      {x, y, stroke, h},
+      {x + w - stroke, y, stroke, h}
     ]
 
     Enum.reduce(edges, page, fn {x, y, w, h}, page ->
-      paste(page, :binary.copy(<<@border>>, w * h), w, h, x, y)
+      tile = if stroke == @stroke, do: @border, else: 0
+      paste(page, :binary.copy(<<tile>>, w * h), w, h, x, y)
     end)
   end
 

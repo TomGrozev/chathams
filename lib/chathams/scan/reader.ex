@@ -18,9 +18,10 @@ defmodule Chathams.Scan.Reader do
     4. `Chathams.Scan.Qr.read/3` reads the QR code of each printed row.
     5. `Chathams.Scan.Ink.read/1` thresholds each cut and keeps the components
        the spec allows.
-    6. `Chathams.Scan.Cuts.search/2` chooses the glyph cuts and makes one
-       batched `Chathams.Scan.Cnn` call per head for the whole page.
-    7. The reader assembles `Chathams.Scan.PageRead`, `Chathams.Scan.RowRead`,
+    6. `Chathams.Scan.LineReader.read/2` reads each inked box and sid cell crop
+       whole, restricted to the characters that kind of crop can hold.
+    7. The reader marks a doubtful reading with score 0.0 and assembles
+       `Chathams.Scan.PageRead`, `Chathams.Scan.RowRead`,
        `Chathams.Scan.BoxRead` and `Chathams.Scan.CellRead` structs.
 
   The reader deliberately does not store files, create records, compare scores
@@ -31,14 +32,22 @@ defmodule Chathams.Scan.Reader do
     Boxes,
     BoxRead,
     CellRead,
-    Cuts,
     Ink,
+    LineReader,
     Markers,
     PageRead,
     Qr,
     Render,
     RowRead
   }
+
+  # A line reading under this score goes to review. Chosen on 1,618 sample
+  # crops.
+  @min_score 0.95
+
+  # A doubtful reading gets a score below every review threshold so the
+  # existing review flag catches it.
+  @doubtful_score 0.0
 
   @doc """
   Reads every page of `pdf` against the geometry in `template`.
@@ -91,8 +100,8 @@ defmodule Chathams.Scan.Reader do
 
     plans =
       Enum.map(rows, fn row ->
-        kind = row_kind(pixels, template, row)
         cuts = Boxes.locate(image, template, row)
+        kind = row_kind(cuts)
         box_cuts = Enum.filter(cuts, &(&1.kind != :sid_cell))
         cell_cuts = if kind == :blank, do: Enum.filter(cuts, &(&1.kind == :sid_cell)), else: []
 
@@ -104,15 +113,6 @@ defmodule Chathams.Scan.Reader do
         %{row: row, kind: kind, boxes: boxes, cells: cells, qr: qr}
       end)
 
-    items =
-      Enum.flat_map(plans, fn plan ->
-        Enum.map(plan.boxes, fn {_cut, _crop, ink} -> {:digits, ink} end) ++
-          Enum.map(plan.cells, fn {_cut, _crop, ink} -> {:alphanumeric, ink} end)
-      end)
-
-    results = Cuts.search(items)
-    {plans, _rest} = attach_results(plans, results)
-
     %PageRead{
       number: number,
       status: :ok,
@@ -123,56 +123,112 @@ defmodule Chathams.Scan.Reader do
       template: template,
       template_version: template.version(),
       markers: markers,
-      rows: Enum.map(plans, &row_read(&1, template))
+      rows: Enum.map(plans, &row_read/1)
     }
   end
 
-  # A box cut gets no crop when it holds no ink, so the blank box stays cheap
-  # to read.
+  # A box cut gets no crop when the component rules leave nothing, so an empty
+  # framed box reads as empty with no crop. An inked box keeps its crop even
+  # when the line reader finds no valid amount, so the ledger can tell it from
+  # an empty box.
   defp read_box_cut(page_image, pixels, cut, width, height) do
     if ink?(pixels, cut) do
       crop = crop(page_image, cut, width, height)
-      {cut, crop, Ink.read(crop)}
+      ink = Ink.read(crop)
+
+      if ink.empty? and not ink.clipped? do
+        %BoxRead{kind: cut.kind, number: cut.number}
+      else
+        read_amount(cut, crop, ink)
+      end
     else
-      {cut, nil, %Ink{}}
+      %BoxRead{kind: cut.kind, number: cut.number}
     end
   end
 
+  defp read_amount(cut, crop, ink) do
+    result = LineReader.read(crop, :amount)
+    amount = parse_amount(result.text)
+
+    doubtful? =
+      amount == nil or doubtful?(ink, result) or decimal_mismatch?(ink, result.text)
+
+    score = if doubtful?, do: @doubtful_score, else: result.score
+
+    %BoxRead{
+      kind: cut.kind,
+      number: cut.number,
+      amount: amount,
+      characters: characters(result.text, score),
+      score: score,
+      cuts: [],
+      crop: crop
+    }
+  end
+
+  # A sid cell is read whole, restricted to one sid character. A cell with no
+  # ink is not read and keeps a nil char and score.
   defp read_cell_cut(page_image, pixels, cut, width, height) do
     crop = crop(page_image, cut, width, height)
-    {cut, crop, if(ink?(pixels, cut), do: Ink.read(crop), else: %Ink{})}
+
+    if ink?(pixels, cut) do
+      ink = Ink.read(crop)
+
+      if ink.empty? and not ink.clipped? do
+        %CellRead{position: cut.number, crop: crop}
+      else
+        read_sid_char(cut, crop, ink)
+      end
+    else
+      %CellRead{position: cut.number, crop: crop}
+    end
   end
 
-  # Walks the flat result list back onto the boxes and cells that produced it,
-  # keeping each row's order.
-  defp attach_results(plans, results) do
-    {plans, rest} =
-      Enum.map_reduce(plans, results, fn plan, rest ->
-        {boxes, rest} = take_results(plan.boxes, rest)
-        {cells, rest} = take_results(plan.cells, rest)
-        {%{plan | boxes: boxes, cells: cells}, rest}
-      end)
+  defp read_sid_char(cut, crop, ink) do
+    result = LineReader.read(crop, :sid_char)
 
-    {plans, rest}
+    {char, one_char?} =
+      case String.graphemes(result.text) do
+        [char] -> {char, true}
+        _ -> {"?", false}
+      end
+
+    score = if one_char? and not doubtful?(ink, result), do: result.score, else: @doubtful_score
+
+    %CellRead{position: cut.number, char: char, score: score, crop: crop}
   end
 
-  defp take_results(entries, results) do
-    {entries, rest} =
-      Enum.map_reduce(entries, results, fn {cut, crop, ink}, [result | rest] ->
-        {{cut, crop, ink, result}, rest}
-      end)
-
-    {entries, rest}
+  # A reading is doubtful when the line reader is unsure of the score or the
+  # restriction, or the ink rules saw clipped handwriting.
+  defp doubtful?(ink, result) do
+    below_score?(result.score) or not result.agrees? or ink.clipped?
   end
 
-  defp row_read(plan, _template) do
-    cells = Enum.map(plan.cells, &cell_read/1)
-    boxes = Enum.map(plan.boxes, &box_read/1)
+  defp below_score?(nil), do: true
+  defp below_score?(score), do: score < @min_score
 
+  defp decimal_mismatch?(ink, text) do
+    Enum.any?(ink.components, & &1.decimal_point?) != String.contains?(text, ".")
+  end
+
+  defp parse_amount(text) do
+    case Decimal.parse(text) do
+      {value, ""} -> value
+      _ -> nil
+    end
+  end
+
+  # One entry per character of the read text, each carrying the reading's
+  # score: the line reader scores the whole line, not one character at a time.
+  defp characters(text, score) do
+    for char <- String.graphemes(text), do: %{char: char, score: score}
+  end
+
+  defp row_read(plan) do
     {sid, sid_source} =
       case plan.kind do
         :printed -> {printed_sid(plan.qr), :qr_code}
-        :blank -> {Enum.map_join(cells, "", &(&1.char || "?")), :sid_cells}
+        :blank -> {Enum.map_join(plan.cells, "", &(&1.char || "?")), :sid_cells}
       end
 
     %RowRead{
@@ -180,8 +236,8 @@ defmodule Chathams.Scan.Reader do
       kind: plan.kind,
       sid: sid,
       sid_source: sid_source,
-      cells: cells,
-      boxes: boxes
+      cells: plan.cells,
+      boxes: plan.boxes
     }
   end
 
@@ -194,63 +250,17 @@ defmodule Chathams.Scan.Reader do
 
   defp printed_sid(:unreadable), do: "???????"
 
-  defp cell_read({cut, crop, _ink, result}) do
-    {char, score} =
-      case result.glyphs do
-        [] -> {nil, nil}
-        glyphs -> glyphs |> Enum.max_by(& &1.score) |> then(&{&1.char, &1.score})
-      end
-
-    %CellRead{position: cut.number, char: char, score: score, crop: crop}
-  end
-
-  defp box_read({cut, crop, ink, result}) do
-    %BoxRead{
-      kind: cut.kind,
-      number: cut.number,
-      amount: amount(ink, result),
-      characters: result.glyphs,
-      score: result.score,
-      cuts: result.cuts,
-      crop: crop
-    }
-  end
-
-  # The decimal component is deliberately absent from the recognition, so the
-  # reader places it back between the glyphs by its x position.
-  defp amount(ink, result) do
-    if ink.empty? do
-      nil
-    else
-      dots = for component <- ink.components, component.decimal_point?, do: {component.x_px, "."}
-
-      text =
-        (Enum.map(result.glyphs, &{&1.x_px, &1.char}) ++ dots)
-        |> Enum.sort_by(&elem(&1, 0))
-        |> Enum.map_join(&elem(&1, 1))
-
-      case Decimal.parse(text) do
-        {value, ""} -> value
-        _ -> nil
-      end
-    end
-  end
-
   # A blank row prints the seven sid cell borders; a printed row prints a QR
-  # code, a name and a sid instead. The top border of the last cell tells the
-  # two apart even when the QR code is unreadable.
-  defp row_kind(pixels, template, row) do
-    rect = template.sid_cells(row) |> List.last()
-    page = template.page()
-    {height, width} = Nx.shape(pixels)
+  # code, a name and a sid instead. Boxes.locate snaps a sid cell only when a
+  # closed printed border of cell size lies within the snap margin, so a
+  # majority of the seven cells finding one tells the two apart even when the
+  # QR code is unreadable. The name slot is 7 mm high and the sid slot 4 mm,
+  # under the 8 mm lower bound for a 10 mm cell, and the 14 mm QR is over the
+  # 12 mm upper bound and overlaps only the first two cells.
+  defp row_kind(cuts) do
+    cells = Enum.filter(cuts, &(&1.kind == :sid_cell))
 
-    x = round(rect.x_mm / page.width_mm * width)
-    y = round(rect.y_mm / page.height_mm * height)
-    w = round(rect.width_mm / page.width_mm * width)
-
-    band = Nx.slice(pixels, [y + 1, x + 4], [3, max(1, w - 8)])
-    dark = Nx.sum(Nx.less(band, 200)) |> Nx.to_number()
-    if dark / (3 * max(1, w - 8)) > 0.4, do: :blank, else: :printed
+    if Enum.count(cells, & &1.snapped?) >= 4, do: :blank, else: :printed
   end
 
   defp crop(image, cut, width, height) do
