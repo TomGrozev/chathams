@@ -269,6 +269,30 @@ defmodule ChathamsWeb.PortalLiveTest do
       assert has_element?(view, "#statement-open", "Normal")
     end
 
+    test "keeps and escapes line breaks in the reminder text and bank details", %{conn: conn} do
+      staff = staff_fixture(%{email: "ada@example.com", not_in_directory: false})
+      posted_scan(staff, "20.00", %{collected_on: ~D[2026-11-01]})
+      reminder_settings()
+      Settings.ensure_exists!()
+
+      Settings.get()
+      |> Ecto.Changeset.change(
+        reminder_text_normal: "First line\nSecond <line>",
+        bank_details: "Bank: Chathams\nAcct: 12-3456"
+      )
+      |> Chathams.Repo.update!()
+
+      today(~D[2026-11-09])
+      assert :ok = perform_job(Chathams.Reminders.Worker, %{})
+
+      {:ok, view, html} = live(log_in(conn, identity: staff.sid), ~p"/")
+
+      assert has_element?(view, "#reminder-text.pt-linebreaks")
+      assert html =~ "First line\nSecond &lt;line&gt;"
+      refute html =~ "Second <line>"
+      assert html =~ "Bank: Chathams\nAcct: 12-3456"
+    end
+
     test "a staff member in credit sees no banner", %{conn: conn} do
       staff = staff_fixture(%{not_in_directory: false})
 

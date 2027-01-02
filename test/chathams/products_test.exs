@@ -2,6 +2,7 @@ defmodule Chathams.ProductsTest do
   use Chathams.DataCase, async: true
 
   alias Blank.Audit
+  alias Blank.Audit.AuditLog
   alias Chathams.Products
   alias Chathams.Products.Product
 
@@ -35,6 +36,17 @@ defmodule Chathams.ProductsTest do
                {"Bakery", [%Product{name: "Bread"}]},
                {"Fruit", [%Product{name: "Apple"}, %Product{name: "Banana"}]},
                {"Other", [%Product{name: "Salt"}]}
+             ] = Products.list_price_list()
+    end
+
+    test "puts uncategorised products in the one Other group" do
+      product_fixture(%{name: "Salt", category: nil})
+      product_fixture(%{name: "Olives", category: "Other"})
+      product_fixture(%{name: "Bread", category: "Bakery"})
+
+      assert [
+               {"Bakery", [%Product{name: "Bread"}]},
+               {"Other", [%Product{name: "Olives"}, %Product{name: "Salt"}]}
              ] = Products.list_price_list()
     end
 
@@ -103,6 +115,20 @@ defmodule Chathams.ProductsTest do
 
       assert errors_on(changeset)[:price]
     end
+
+    test "rejects a price with more than two decimal places" do
+      assert {:error, changeset} =
+               Products.create_product(%{name: "Milk", price: "1.204"})
+
+      assert errors_on(changeset)[:price] == ["must have at most two decimal places"]
+    end
+
+    test "rejects a price above the column range" do
+      assert {:error, changeset} =
+               Products.create_product(%{name: "Milk", price: "100000000"})
+
+      assert errors_on(changeset)[:price] == ["must be less than or equal to 99999999.99"]
+    end
   end
 
   describe "update_product/2" do
@@ -133,6 +159,16 @@ defmodule Chathams.ProductsTest do
       assert {:ok, %Product{name: "Renamed"}} =
                Products.update_product(product, %{name: "Renamed"})
 
+      assert Audit.list_all(where: [action: "app.product_price_changed"]) == []
+    end
+
+    test "keeps the old price when the price change entry cannot be written" do
+      product = product_fixture(%{price: "2.50"})
+      audit_context = %{AuditLog.system() | params: %{unwritable: self()}}
+
+      assert catch_error(Products.update_product(product, %{price: "3.25"}, audit_context))
+
+      assert Products.get_product!(product.id).price == Decimal.new("2.50")
       assert Audit.list_all(where: [action: "app.product_price_changed"]) == []
     end
 

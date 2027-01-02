@@ -9,22 +9,22 @@ defmodule ChathamsWeb.SheetComponentsTest do
   alias Chathams.Sheet
 
   @max_lengths %{
-    sheet_title: 40,
+    sheet_title: 30,
     sheet_tagline: 80,
     sheet_instruction_1_lead: 30,
-    sheet_instruction_1_body: 150,
+    sheet_instruction_1_body: 100,
     sheet_instruction_2_lead: 30,
-    sheet_instruction_2_body: 150,
+    sheet_instruction_2_body: 80,
     sheet_instruction_3_lead: 30,
-    sheet_instruction_3_body: 150,
+    sheet_instruction_3_body: 80,
     sheet_instruction_4_lead: 30,
-    sheet_instruction_4_body: 150,
+    sheet_instruction_4_body: 60,
     sheet_purchases_heading: 20,
-    sheet_cash_paid_heading: 20,
+    sheet_cash_paid_heading: 18,
     sheet_blank_row_instruction: 80,
     sheet_footer_line_1: 60,
     sheet_footer_line_2: 100,
-    sheet_portal_address: 120
+    sheet_portal_address: 20
   }
 
   test "prints a QR code with the sid on each staff row" do
@@ -57,6 +57,82 @@ defmodule ChathamsWeb.SheetComponentsTest do
     assert html =~ settings.sheet_instruction_1_body
     assert html =~ settings.sheet_blank_row_instruction
     assert html =~ settings.sheet_portal_address
+  end
+
+  test "the app serves every font the sheet prints with" do
+    html = render_sheet([page_of([staff("ABC1234", "Ada", "Lovelace")])], Settings.default())
+    urls = ~r/url\("([^"]+)"\)/ |> Regex.scan(html, capture: :all_but_first) |> List.flatten()
+
+    for font <-
+          ~w(AtkinsonHyperlegible-Regular AtkinsonHyperlegible-Bold Inter-Regular Inter-Bold) do
+      assert url = Enum.find(urls, &(&1 =~ font)), "the sheet does not load #{font}"
+      conn = get(build_conn(), url)
+
+      assert response(conn, 200) != ""
+      assert get_resp_header(conn, "content-type") == ["font/ttf"]
+    end
+  end
+
+  test "the default texts print at their full size" do
+    html = render_sheet([Sheet.blank_page()], Settings.default())
+
+    assert font_size(html, "sheet_title") == 19.0
+    assert font_size(html, "sheet_tagline") == 9.0
+    for block <- 1..4, do: assert(font_size(html, "sheet_instruction_#{block}") == 9.0)
+    assert font_size(html, "sheet_purchases_heading") == 8.0
+    assert font_size(html, "sheet_cash_paid_heading") == 8.0
+    assert font_size(html, "sheet_footer_line_1") == 7.0
+    assert font_size(html, "sheet_footer_line_2") == 7.0
+    assert font_size(html, "blank_row_instruction") == 7.0
+  end
+
+  # The letter counts are what the slots hold in a PDF printed from Chromium.
+  test "text that is too wide for its slot prints smaller" do
+    for {slot, full_size, fits, too_wide} <- [
+          {:sheet_tagline, 9.0, 48, 51},
+          {:sheet_cash_paid_heading, 8.0, 10, 12},
+          {:sheet_footer_line_2, 7.0, 57, 60},
+          # This slot holds two lines of 29 letters.
+          {:sheet_blank_row_instruction, 7.0, 56, 60}
+        ] do
+      [at_full_size, smaller] =
+        for count <- [fits, too_wide] do
+          settings = Map.put(Settings.default(), slot, String.duplicate("W", count))
+          name = String.replace_prefix("#{slot}", "sheet_blank", "blank")
+          font_size(render_sheet([Sheet.blank_page()], settings), name)
+        end
+
+      assert at_full_size == full_size
+      assert smaller < full_size
+    end
+  end
+
+  test "saved text over the limits prints whole" do
+    settings = %{
+      Settings.default()
+      | sheet_instruction_4_body: String.duplicate("Long body ", 15),
+        sheet_portal_address: "https://ledger.example/" <> String.duplicate("a", 97)
+    }
+
+    html = render_sheet([Sheet.blank_page()], settings)
+
+    assert html =~ settings.sheet_portal_address
+    size = font_size(html, "sheet_instruction_4")
+    assert size >= 4.0 and size < 9.0
+  end
+
+  test "a long staff name prints smaller so that all of it fits" do
+    name_size = fn first_name, last_name ->
+      page = page_of([staff("ABC1234", first_name, last_name)])
+      font_size(render_sheet([page], Settings.default()), "name")
+    end
+
+    assert name_size.("Ada", "Lovelace") == 11.0
+    # At 8.5 points the slot holds two lines.
+    assert name_size.("Maximiliana Alexandrina", "Featherstonehaugh") == 8.5
+
+    assert name_size.("Wolfgang Amadeus Maximilian", "Wittgenstein-Hohenzollern-Sigmaringen") <
+             8.5
   end
 
   test "maximum-length text keeps every rectangle inside the page and unshared" do
@@ -108,8 +184,13 @@ defmodule ChathamsWeb.SheetComponentsTest do
     regex |> Regex.scan(html) |> length()
   end
 
+  defp font_size(html, slot) do
+    [_, size] = Regex.run(~r/data-(?:slot|kind)="#{slot}"[^>]*font-size: ([0-9.]+)pt/, html)
+    String.to_float(size)
+  end
+
   defp rects_from_html(html) do
-    ~r/data-rect[^>]*style="left: ([0-9.]+)mm; top: ([0-9.]+)mm; width: ([0-9.]+)mm; height: ([0-9.]+)mm"/
+    ~r/data-rect[^>]*style="left: ([0-9.]+)mm; top: ([0-9.]+)mm; width: ([0-9.]+)mm; height: ([0-9.]+)mm[;"]/
     |> Regex.scan(html)
     |> Enum.map(fn [_, x, y, width, height] ->
       %{

@@ -141,13 +141,22 @@ defmodule Chathams.Accounts do
   `last_name` and `email`.
 
   The import is all or nothing: an invalid row or a duplicate sid inserts no
-  rows. The error is a list of `{line, changeset}` pairs, where the line is the
-  line in the CSV file (the header is line 1).
+  rows. The error is a list of every failed row as `{line, changeset}` pairs,
+  where the line is the line in the CSV file (the header is line 1).
 
-  Raises `CSV.DecodeError` when the content is not valid CSV.
+  An empty or header-only file returns `{:error, :empty}`. A file that is not
+  UTF-8 returns `{:error, :invalid_encoding}`, one missing a header returns
+  `{:error, :missing_headers}`, and malformed CSV returns
+  `{:error, :malformed_csv}`.
   """
   @spec import_staff_csv(String.t()) ::
-          {:ok, [Staff.t()]} | {:error, [{pos_integer(), Ecto.Changeset.t()}]}
+          {:ok, [Staff.t()]}
+          | {:error,
+             :empty
+             | :invalid_encoding
+             | :missing_headers
+             | :malformed_csv
+             | [{pos_integer(), Ecto.Changeset.t()}]}
   def import_staff_csv(csv) when is_binary(csv) do
     with {:ok, rows} <- decode_csv(csv),
          {:ok, changesets} <- validate_rows(rows) do
@@ -206,29 +215,96 @@ defmodule Chathams.Accounts do
   end
 
   defp link_imported(staff, attrs, summary) do
+    # The Directory often has no mail attribute; keep the email the admin typed.
+    attrs = if attrs.email in [nil, ""], do: Map.delete(attrs, :email), else: attrs
+
     case update_staff(staff, attrs) do
       {:ok, staff} -> %{summary | linked: summary.linked ++ [staff]}
       {:error, changeset} -> %{summary | errors: summary.errors ++ [{attrs.sid, changeset}]}
     end
   end
 
-  defp decode_csv(csv) do
-    rows =
-      csv
-      |> String.split(~r/\r?\n/)
-      |> Enum.map(&(&1 <> "\n"))
-      |> CSV.decode!(headers: true)
-      |> Enum.with_index(2)
-      |> Enum.reject(fn {row, _line} -> blank_row?(row) end)
-      |> Enum.map(fn {row, line} -> {line, row} end)
+  @csv_headers ["sid", "first_name", "last_name", "email"]
 
-    {:ok, rows}
+  defp decode_csv(csv) do
+    if String.valid?(csv) do
+      # Excel starts a "CSV UTF-8" file with a byte order mark.
+      lines =
+        csv
+        |> String.trim_leading("\uFEFF")
+        |> String.split(~r/\r?\n/)
+        |> Enum.with_index(1)
+        |> Enum.reject(fn {text, _line} -> String.trim(text) == "" end)
+        |> Enum.map(fn {text, line} -> {line, text} end)
+
+      with [{_line, header_text} | data] <- lines,
+           {:ok, fields} <- parse_csv_row(header_text),
+           header = Enum.map(fields, &String.trim/1),
+           :ok <- validate_headers(header) do
+        decode_data_rows(header, data)
+      else
+        [] -> {:error, :empty}
+        :error -> {:error, :malformed_csv}
+        {:error, reason} -> {:error, reason}
+      end
+    else
+      {:error, :invalid_encoding}
+    end
   end
 
-  defp blank_row?(row), do: Enum.all?(row, fn {_key, value} -> value in [nil, ""] end)
+  defp decode_data_rows(header, data) do
+    result =
+      Enum.reduce_while(data, {:ok, []}, fn {line, text}, {:ok, acc} ->
+        case parse_csv_row(text) do
+          {:ok, fields} ->
+            row = header |> Enum.zip(fields) |> Map.new()
+            {:cont, {:ok, [{line, row} | acc]}}
+
+          :error ->
+            {:halt, {:error, :malformed_csv}}
+        end
+      end)
+
+    case result do
+      {:ok, []} -> {:error, :empty}
+      {:ok, rows} -> {:ok, Enum.reverse(rows)}
+      error -> error
+    end
+  end
+
+  defp parse_csv_row(text) do
+    case text |> then(&[&1 <> "\n"]) |> CSV.decode() |> Enum.to_list() do
+      [{:ok, fields}] -> {:ok, fields}
+      _other -> :error
+    end
+  rescue
+    _error -> :error
+  end
+
+  defp validate_headers(header) do
+    if Enum.all?(@csv_headers, &(&1 in header)), do: :ok, else: {:error, :missing_headers}
+  end
 
   defp validate_rows(rows) do
-    changesets = Enum.map(rows, fn {line, attrs} -> {line, Staff.changeset(%Staff{}, attrs)} end)
+    existing_sids = MapSet.new(Repo.all(from(s in Staff, select: s.sid)))
+
+    {changesets, _seen} =
+      Enum.map_reduce(rows, MapSet.new(), fn {line, attrs}, seen ->
+        changeset = Staff.changeset(%Staff{}, attrs)
+        sid = Ecto.Changeset.get_field(changeset, :sid)
+
+        cond do
+          sid in [nil, ""] ->
+            {{line, changeset}, seen}
+
+          MapSet.member?(seen, sid) or MapSet.member?(existing_sids, sid) ->
+            changeset = Ecto.Changeset.add_error(changeset, :sid, "has already been taken")
+            {{line, changeset}, MapSet.put(seen, sid)}
+
+          true ->
+            {{line, changeset}, MapSet.put(seen, sid)}
+        end
+      end)
 
     case Enum.reject(changesets, fn {_line, changeset} -> changeset.valid? end) do
       [] -> {:ok, changesets}

@@ -36,9 +36,80 @@ defmodule ChathamsWeb.Admin.SheetPrintLiveTest do
       |> render_change()
 
     assert page_count(html) == 4
+  end
+
+  test "an extra blank sheet count outside 0 to 50 is refused and cannot be printed", %{
+    conn: conn
+  } do
+    AccountsFixtures.staff_fixture()
+    {:ok, view, _html} = live(conn, @print_path)
+
+    for count <- ["51", "-1", "two", "1.5", ""] do
+      change_extra(view, "3")
+      html = change_extra(view, count)
+
+      assert has_element?(view, "#sheet-print-form", "must be a whole number from 0 to 50")
+      assert has_element?(view, "#print-sheets[disabled]")
+      assert has_element?(view, ~S|#sheet-print > .ledger-preview.print\:hidden|)
+      assert page_count(html) == 4
+    end
+
+    for {count, pages} <- [{"0", 1}, {"50", 51}] do
+      html = change_extra(view, count)
+
+      refute has_element?(view, "#sheet-print-form", "must be a whole number from 0 to 50")
+      refute has_element?(view, "#print-sheets[disabled]")
+      refute has_element?(view, ~S|#sheet-print > .ledger-preview.print\:hidden|)
+      assert page_count(html) == pages
+    end
+  end
+
+  test "pressing Enter in the extra blank sheets field keeps the count", %{conn: conn} do
+    AccountsFixtures.staff_fixture()
+    {:ok, view, _html} = live(conn, @print_path)
+
+    change_extra(view, "3")
+
+    html =
+      view
+      |> form("#sheet-print-form", print: %{extra_blank_sheets: "3"})
+      |> render_submit()
+
+    assert page_count(html) == 4
+    assert has_element?(view, ~S|#print_extra_blank_sheets[value="3"]|)
+  end
+
+  test "a Print click that arrives with a refused count does not print", %{conn: conn} do
+    {:ok, view, _html} = live(conn, @print_path)
+
+    change_extra(view, "51")
+    render_click(view, "print")
+
+    refute_push_event(view, "print", %{})
+  end
+
+  test "Print asks the browser to print", %{conn: conn} do
+    {:ok, view, _html} = live(conn, @print_path)
+
+    assert has_element?(view, "#sheet-print[phx-hook$='.PrintSheet']")
 
     view |> element("#print-sheets") |> render_click()
-    assert has_element?(view, "#ledger-sheet-print")
+    assert_push_event(view, "print", %{})
+  end
+
+  test "only the ledger sheets reach the paper", %{conn: conn} do
+    AccountsFixtures.staff_fixture()
+    page = conn |> get(@print_path) |> html_response(200) |> LazyHTML.from_document()
+
+    assert Enum.empty?(LazyHTML.query(page, "nav"))
+    assert Enum.count(LazyHTML.query(page, "#sheet-print > :not(.print\\:hidden)")) == 1
+    assert Enum.count(LazyHTML.query(page, "#sheet-print > .ledger-preview .ledger-page")) == 1
+  end
+
+  test "the way back to the admin pages stays off the paper", %{conn: conn} do
+    {:ok, view, _html} = live(conn, @print_path)
+
+    assert has_element?(view, ~S|#sheet-print > .print\:hidden a[href="/admin/home"]|)
   end
 
   test "prints each staff row with its sid QR code and blank rows with seven sid cells", %{
@@ -75,6 +146,10 @@ defmodule ChathamsWeb.Admin.SheetPrintLiveTest do
 
     assert position(html, "ORD0001") < position(html, "ORD0002")
     assert Accounts.list_staff() |> Enum.map(& &1.last_name) == ["Adams", "Baker"]
+  end
+
+  defp change_extra(view, count) do
+    view |> form("#sheet-print-form", print: %{extra_blank_sheets: count}) |> render_change()
   end
 
   defp page_count(html), do: Regex.scan(~r/data-page/, html) |> length()

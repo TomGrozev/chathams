@@ -2,9 +2,9 @@ defmodule Chathams.Sheet do
   @moduledoc """
   Builds the pages of a printed ledger sheet run.
 
-  Every page holds eight rows. Staff are ordered by last name, the last staff
-  page is filled up with blank rows, and the admin can add blank sheets after
-  the staff pages.
+  Every page holds eight rows. Staff are ordered by last name without regard to
+  case or accents, the last staff page is filled up with blank rows, and the
+  admin can add blank sheets after the staff pages.
   """
 
   alias Chathams.Accounts.Staff
@@ -12,6 +12,19 @@ defmodule Chathams.Sheet do
 
   @type row :: %{kind: :staff, staff: Staff.t()} | %{kind: :blank}
   @type page :: [row()]
+
+  # Letters that Unicode does not split into a base letter and an accent.
+  @base_letters %{
+    "æ" => "ae",
+    "đ" => "d",
+    "ð" => "d",
+    "ı" => "i",
+    "ł" => "l",
+    "ø" => "o",
+    "œ" => "oe",
+    "ß" => "ss",
+    "þ" => "th"
+  }
 
   @doc """
   Builds the pages for the staff to print.
@@ -30,7 +43,7 @@ defmodule Chathams.Sheet do
     staff_pages =
       staff
       |> Enum.reject(& &1.deactivated_at)
-      |> Enum.sort_by(&{&1.last_name, &1.first_name})
+      |> Enum.sort_by(&{sort_name(&1.last_name), sort_name(&1.first_name), &1.sid})
       |> Enum.chunk_every(Template.rows_per_page())
       |> Enum.map(&fill_page/1)
 
@@ -41,6 +54,14 @@ defmodule Chathams.Sheet do
   @spec blank_page() :: page()
   def blank_page do
     List.duplicate(%{kind: :blank}, Template.rows_per_page())
+  end
+
+  defp sort_name(name) do
+    name
+    |> String.downcase()
+    |> String.normalize(:nfd)
+    |> String.replace(~r/\p{Mn}/u, "")
+    |> String.replace(Map.keys(@base_letters), &Map.fetch!(@base_letters, &1))
   end
 
   defp fill_page(rows) do

@@ -1,5 +1,10 @@
 defmodule ChathamsWeb.Admin.SheetPrintLive do
-  @moduledoc false
+  @moduledoc """
+  The ledger sheet print page.
+
+  The page skips Blank's admin layout so the browser prints only the sheets.
+  The controls and the way back to the admin pages show on screen only.
+  """
 
   use ChathamsWeb, :live_view
   use Blank.Authorization, :sheet
@@ -8,42 +13,37 @@ defmodule ChathamsWeb.Admin.SheetPrintLive do
   alias Chathams.Settings
   alias Chathams.Sheet
 
-  on_mount {__MODULE__, :active_link}
-
-  @doc false
-  @spec on_mount(atom(), map(), map(), Phoenix.LiveView.Socket.t()) ::
-          {:cont, Phoenix.LiveView.Socket.t()}
-  def on_mount(:active_link, _params, _session, socket) do
-    # Blank.Nav only assigns an active link for registered admin pages. This
-    # route is a LiveView inside the admin block, so give the layout a keyless
-    # link after Blank's own hook runs.
-    {:cont,
-     attach_hook(socket, :sheet_print_active_link, :handle_params, fn _params, _uri, socket ->
-       {:cont, assign(socket, :active_link, %{key: :sheet_print})}
-     end)}
-  end
-
   @impl Phoenix.LiveView
   def mount(_params, _session, socket) do
-    extra = 0
-
     {:ok,
      socket
      |> assign(:settings, Settings.get())
-     |> assign(:extra_blank_sheets, extra)
-     |> assign(:pages, build_pages(extra))
-     |> assign(:form, to_form(%{"extra_blank_sheets" => Integer.to_string(extra)}, as: :print)),
-     layout: {Blank.LayoutView, :admin}}
+     |> assign(:pages, build_pages(0))
+     |> assign(:form, to_form(%{"extra_blank_sheets" => "0"}, as: :print)), layout: false}
   end
 
   @impl Phoenix.LiveView
-  def handle_event("change-extra", %{"print" => %{"extra_blank_sheets" => value}}, socket) do
-    extra = parse_extra(value)
+  def handle_event(
+        "change-extra",
+        %{"print" => %{"extra_blank_sheets" => value} = params},
+        socket
+      ) do
+    case parse_extra(value) do
+      {:ok, extra} ->
+        {:noreply,
+         socket
+         |> assign(:pages, build_pages(extra))
+         |> assign(:form, to_form(params, as: :print))}
 
-    {:noreply,
-     socket
-     |> assign(:extra_blank_sheets, extra)
-     |> assign(:pages, build_pages(extra))}
+      {:error, message} ->
+        errors = [extra_blank_sheets: {message, []}]
+        {:noreply, assign(socket, :form, to_form(params, as: :print, errors: errors))}
+    end
+  end
+
+  # A click can arrive before the browser has disabled the button.
+  def handle_event("print", _params, %{assigns: %{form: %{errors: [_ | _]}}} = socket) do
+    {:noreply, socket}
   end
 
   def handle_event("print", _params, socket) do
@@ -55,38 +55,47 @@ defmodule ChathamsWeb.Admin.SheetPrintLive do
     |> Sheet.pages(extra_blank_sheets: extra)
   end
 
-  defp parse_extra(value) when is_binary(value) do
+  defp parse_extra(value) do
     case Integer.parse(value) do
-      {extra, ""} when extra >= 0 and extra <= 50 -> extra
-      _ -> 0
+      {extra, ""} when extra in 0..50 -> {:ok, extra}
+      _ -> {:error, "must be a whole number from 0 to 50"}
     end
   end
-
-  defp parse_extra(value) when is_integer(value) and value >= 0 and value <= 50, do: value
-  defp parse_extra(_), do: 0
 
   @impl Phoenix.LiveView
   def render(assigns) do
     ~H"""
-    <div id="sheet-print">
-      <.header>
-        Print ledger sheets
-        <:subtitle>Choose how many blank sheets follow the staff pages, then print.</:subtitle>
-      </.header>
+    <div id="sheet-print" phx-hook=".PrintSheet">
+      <div id="sheet-print-controls" class="mx-auto max-w-7xl p-6 print:hidden">
+        <.header>
+          Print ledger sheets
+          <:subtitle>Choose how many blank sheets follow the staff pages, then print.</:subtitle>
+          <:actions>
+            <.button navigate={Path.join(@path_prefix, "/home")}>Back to admin home</.button>
+          </:actions>
+        </.header>
 
-      <.form for={@form} id="sheet-print-form" phx-change="change-extra">
-        <.input
-          field={@form[:extra_blank_sheets]}
-          type="number"
-          min="0"
-          max="50"
-          label="Extra blank sheets"
-        />
-      </.form>
+        <.form
+          for={@form}
+          id="sheet-print-form"
+          phx-change="change-extra"
+          phx-submit="change-extra"
+        >
+          <.input
+            field={@form[:extra_blank_sheets]}
+            type="number"
+            min="0"
+            max="50"
+            label="Extra blank sheets"
+          />
+        </.form>
 
-      <.button id="print-sheets" phx-click="print" class="mt-4">Print</.button>
+        <.button id="print-sheets" phx-click="print" variant="primary" disabled={@form.errors != []}>
+          Print
+        </.button>
+      </div>
 
-      <div class="ledger-preview mt-6">
+      <div class={["ledger-preview", @form.errors != [] && "print:hidden"]}>
         <ChathamsWeb.SheetComponents.ledger_sheet
           pages={@pages}
           settings={@settings}
@@ -97,7 +106,8 @@ defmodule ChathamsWeb.Admin.SheetPrintLive do
       <script :type={Phoenix.LiveView.ColocatedHook} name=".PrintSheet">
         export default {
           mounted() {
-            this.handleEvent("print", () => window.print())
+            // Printing before the sheet fonts arrive would leave their text out.
+            this.handleEvent("print", () => document.fonts.ready.then(() => window.print()))
           }
         }
       </script>

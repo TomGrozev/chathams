@@ -4,6 +4,8 @@ defmodule Chathams.Settings.Setting do
   use Ecto.Schema
   import Ecto.Changeset
 
+  alias Chathams.Sheet.Template
+
   @derive {
     Blank.Schema,
     # Blank's derive turns literal field names into patterns the compiler reads
@@ -18,10 +20,16 @@ defmodule Chathams.Settings.Setting do
       reminder_interval_weeks: [label: "Reminder interval (weeks)"],
       reminder_weekday: [label: "Reminder weekday (1 = Monday)"],
       reminders_enabled: [label: "Reminders enabled"],
-      reminder_text_normal: [label: "Normal reminder text"],
-      reminder_text_firm: [label: "Firm reminder text"],
+      reminder_text_normal: [
+        label: "Normal reminder text",
+        module: ChathamsWeb.Fields.MultilineText
+      ],
+      reminder_text_firm: [
+        label: "Firm reminder text",
+        module: ChathamsWeb.Fields.MultilineText
+      ],
       reminders_before_firm: [label: "Reminders in a row before the firm text"],
-      bank_details: [label: "Bank details"],
+      bank_details: [label: "Bank details", module: ChathamsWeb.Fields.MultilineText],
       email_sender: [label: "Email sender address"],
       sheet_title: [label: "Ledger sheet title"],
       sheet_tagline: [label: "Ledger sheet tagline"],
@@ -126,40 +134,83 @@ defmodule Chathams.Settings.Setting do
       greater_than_or_equal_to: 0,
       less_than_or_equal_to: 1
     )
-    |> validate_number(:duplicate_min_filled_boxes, greater_than_or_equal_to: 1)
+    # Duplicate detection counts the filled boxes of a whole page. An interval or
+    # a wait for the firm text longer than a year would in effect turn it off, and
+    # the reminder limit is as large as its numeric(10,2) column holds.
+    |> validate_number(:duplicate_min_filled_boxes,
+      greater_than_or_equal_to: 1,
+      less_than_or_equal_to:
+        Template.rows_per_page() * (Template.price_box_count() + Template.cash_paid_box_count())
+    )
     |> validate_number(:duplicate_match_share,
       greater_than_or_equal_to: 1,
       less_than_or_equal_to: 100
     )
-    |> validate_number(:scan_retention_days, greater_than_or_equal_to: 0)
-    |> validate_number(:reminder_limit, greater_than_or_equal_to: 0)
-    |> validate_number(:reminder_interval_weeks, greater_than_or_equal_to: 1)
+    |> validate_number(:scan_retention_days,
+      greater_than_or_equal_to: 0,
+      less_than_or_equal_to: 3650
+    )
+    |> validate_number(:reminder_limit,
+      greater_than_or_equal_to: 0,
+      less_than_or_equal_to: Decimal.new("99999999.99")
+    )
+    |> validate_number(:reminder_interval_weeks,
+      greater_than_or_equal_to: 1,
+      less_than_or_equal_to: 52
+    )
     |> validate_number(:reminder_weekday,
       greater_than_or_equal_to: 1,
       less_than_or_equal_to: 7
     )
-    |> validate_number(:reminders_before_firm, greater_than_or_equal_to: 1)
+    |> validate_number(:reminders_before_firm,
+      greater_than_or_equal_to: 1,
+      less_than_or_equal_to: 52
+    )
     |> validate_format(:email_sender, ~r/^[^@\s]+@[^@\s]+$/, message: "must be an email address")
     |> validate_length(:reminder_text_normal, max: 2000)
     |> validate_length(:reminder_text_firm, max: 2000)
     |> validate_length(:bank_details, max: 500)
     |> validate_length(:email_sender, max: 254)
-    |> validate_length(:sheet_title, max: 40)
+    |> validate_length(:sheet_title, max: 30)
     |> validate_length(:sheet_tagline, max: 80)
     |> validate_length(:sheet_instruction_1_lead, max: 30)
-    |> validate_length(:sheet_instruction_1_body, max: 150)
     |> validate_length(:sheet_instruction_2_lead, max: 30)
-    |> validate_length(:sheet_instruction_2_body, max: 150)
     |> validate_length(:sheet_instruction_3_lead, max: 30)
-    |> validate_length(:sheet_instruction_3_body, max: 150)
     |> validate_length(:sheet_instruction_4_lead, max: 30)
-    |> validate_length(:sheet_instruction_4_body, max: 150)
+    |> validate_block([:sheet_instruction_1_lead, :sheet_instruction_1_body], 130)
+    |> validate_block([:sheet_instruction_2_lead, :sheet_instruction_2_body], 110)
+    |> validate_block([:sheet_instruction_3_lead, :sheet_instruction_3_body], 110)
+    |> validate_block(
+      [:sheet_instruction_4_lead, :sheet_instruction_4_body, :sheet_portal_address],
+      110
+    )
     |> validate_length(:sheet_purchases_heading, max: 20)
-    |> validate_length(:sheet_cash_paid_heading, max: 20)
+    |> validate_length(:sheet_cash_paid_heading, max: 18)
     |> validate_length(:sheet_blank_row_instruction, max: 80)
     |> validate_length(:sheet_footer_line_1, max: 60)
     |> validate_length(:sheet_footer_line_2, max: 100)
-    |> validate_length(:sheet_portal_address, max: 120)
     |> validate_length(:not_staff_text, max: 200)
+  end
+
+  # The texts of one instruction block print in one slot. Only changed texts get
+  # the error, so a block saved under an older limit does not stop other settings
+  # from being saved.
+  defp validate_block(changeset, fields, max) do
+    length = fields |> Enum.map(&String.length(get_field(changeset, &1) || "")) |> Enum.sum()
+
+    if length > max do
+      fields
+      |> Enum.filter(&changed?(changeset, &1))
+      |> Enum.reduce(changeset, fn field, changeset ->
+        add_error(
+          changeset,
+          field,
+          "the texts of this instruction can be at most %{max} characters together",
+          max: max
+        )
+      end)
+    else
+      changeset
+    end
   end
 end

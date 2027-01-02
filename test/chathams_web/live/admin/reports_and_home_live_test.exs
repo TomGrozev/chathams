@@ -305,6 +305,15 @@ defmodule ChathamsWeb.Admin.ReportsAndHomeLiveTest do
       assert marked == 1
     end
 
+    test "links to the ledger sheet print page", %{conn: conn} do
+      {:ok, view, _html} = live(conn, "/admin/home")
+
+      assert {:ok, _print, html} =
+               view |> element("#home-print-sheets") |> render_click() |> follow_redirect(conn)
+
+      assert html =~ "Print ledger sheets"
+    end
+
     test "is the admin landing page", %{conn: conn} do
       assert conn |> get("/admin") |> redirected_to() == "/admin/home"
     end

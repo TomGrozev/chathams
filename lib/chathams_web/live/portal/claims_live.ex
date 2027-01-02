@@ -29,7 +29,7 @@ defmodule ChathamsWeb.Portal.ClaimsLive do
 
       <section id="payment-details" class="pt-card pt-rise" aria-labelledby="payment-details-title">
         <h2 id="payment-details-title" class="pt-section-title">How to pay</h2>
-        <p class="pt-lede">{@bank_details}</p>
+        <p class="pt-lede pt-linebreaks">{@bank_details}</p>
         <p class="pt-small">
           Use your sid, <strong id="payment-reference">{@current_staff.sid}</strong>, as the payment
           reference.

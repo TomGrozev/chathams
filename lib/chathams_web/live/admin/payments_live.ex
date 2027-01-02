@@ -23,6 +23,13 @@ defmodule ChathamsWeb.Admin.PaymentsLive do
 
   defoverridable render: 1, handle_event: 3
 
+  @payment_fields [
+    {"staff_sid", :staff_sid},
+    {"amount", :amount},
+    {"method", :method},
+    {"received_on", :received_on}
+  ]
+
   @impl Phoenix.LiveView
   def render(%{live_action: :new} = assigns) do
     assigns = assign(assigns, :pending_claims, pending_claims(assigns))
@@ -34,8 +41,9 @@ defmodule ChathamsWeb.Admin.PaymentsLive do
       <.header>
         Pending payment claims
         <:subtitle>
-          This staff member has a pending claim. Confirming the claim instead of recording a new
-          payment uses the amount and date above, so one transfer is not counted twice.
+          This staff member has a pending claim. Confirming the claim with this payment uses the
+          amount and date above, so one payment is not counted twice. Otherwise record this as a
+          separate payment.
         </:subtitle>
       </.header>
 
@@ -55,6 +63,10 @@ defmodule ChathamsWeb.Admin.PaymentsLive do
           Confirm this claim instead
         </.button>
       </div>
+
+      <.button id="record-separate" phx-click="save-separate" variant="neutral">
+        Record a separate payment
+      </.button>
     </section>
     """
   end
@@ -76,6 +88,7 @@ defmodule ChathamsWeb.Admin.PaymentsLive do
       {:ok, _claim} ->
         {:noreply,
          socket
+         |> assign(:claim_question, nil)
          |> put_flash(:info, "Pending payment claim confirmed instead of recording a payment")
          |> push_patch(to: socket.assigns.active_link.url)}
 
@@ -90,23 +103,35 @@ defmodule ChathamsWeb.Admin.PaymentsLive do
     end
   end
 
-  @impl Phoenix.LiveView
+  def handle_event("validate", params, socket) do
+    {:noreply, socket} = Blank.AdminPage.handle_event("validate", params, socket)
+    {:noreply, assign(socket, :claim_question, nil)}
+  end
+
   def handle_event("save", %{"item_params" => attrs}, %{assigns: %{live_action: :new}} = socket) do
-    attrs = Map.take(attrs, ["staff_sid", "amount", "method", "received_on"])
+    attrs = payment_attrs(attrs)
 
-    case Ledger.record_payment(attrs, audit_context: socket.assigns.audit_context) do
-      {:ok, _payment} ->
+    case pending_claims_for(attrs["staff_sid"]) do
+      [] ->
+        save_payment(socket, attrs)
+
+      claims ->
         {:noreply,
          socket
-         |> put_flash(:info, "Payment recorded successfully")
-         |> push_patch(to: socket.assigns.active_link.url)}
-
-      {:error, %Ecto.Changeset{} = changeset} ->
-        {:noreply,
-         socket
-         |> assign(form: to_form(changeset))
-         |> put_flash(:error, changeset_message(changeset))}
+         |> assign(
+           :form,
+           to_form(Blank.Context.change(socket.assigns.item, :new, attrs), as: :item_params)
+         )
+         |> assign(:claim_question, claims)
+         |> put_flash(
+           :error,
+           "This staff member has a pending payment claim. Confirm the claim instead or record a separate payment."
+         )}
     end
+  end
+
+  def handle_event("save-separate", _params, %{assigns: %{live_action: :new}} = socket) do
+    save_payment(socket, payment_attrs(socket.assigns.form.params))
   end
 
   def handle_event("save", _params, %{assigns: %{live_action: :edit}} = socket) do
@@ -121,20 +146,47 @@ defmodule ChathamsWeb.Admin.PaymentsLive do
     Blank.AdminPage.handle_event(event, params, socket)
   end
 
-  defp pending_claims(%{form: %Phoenix.HTML.Form{params: params}}) when is_map(params) do
-    cond do
-      Map.get(params, "method") != "bank_transfer" ->
-        []
+  defp save_payment(socket, attrs) do
+    case Ledger.record_payment(attrs, audit_context: socket.assigns.audit_context) do
+      {:ok, _payment} ->
+        {:noreply,
+         socket
+         |> assign(:claim_question, nil)
+         |> put_flash(:info, "Payment recorded successfully")
+         |> push_patch(to: socket.assigns.active_link.url)}
 
-      Map.get(params, "staff_sid") in [nil, ""] ->
-        []
-
-      true ->
-        Claims.pending_claims(Map.get(params, "staff_sid"))
+      {:error, %Ecto.Changeset{} = changeset} ->
+        {:noreply,
+         socket
+         |> assign(form: to_form(changeset))
+         |> put_flash(:error, changeset_message(changeset))}
     end
   end
 
-  defp pending_claims(_assigns), do: []
+  defp pending_claims(assigns) do
+    case Map.get(assigns, :claim_question) do
+      claims when is_list(claims) ->
+        claims
+
+      _ ->
+        case assigns do
+          %{form: %Phoenix.HTML.Form{params: params}} when is_map(params) ->
+            pending_claims_for(Map.get(params, "staff_sid") || Map.get(params, :staff_sid))
+
+          _ ->
+            []
+        end
+    end
+  end
+
+  defp pending_claims_for(sid) when sid in [nil, ""], do: []
+  defp pending_claims_for(sid), do: Claims.pending_claims(sid)
+
+  defp payment_attrs(params) when is_map(params) do
+    Map.new(@payment_fields, fn {key, atom} ->
+      {key, Map.get(params, key) || Map.get(params, atom)}
+    end)
+  end
 
   defp changeset_message(changeset) do
     Enum.map_join(changeset.errors, ", ", fn {field, {message, _opts}} ->

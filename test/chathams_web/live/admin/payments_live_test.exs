@@ -5,8 +5,10 @@ defmodule ChathamsWeb.Admin.PaymentsLiveTest do
 
   import Phoenix.LiveViewTest
   import Chathams.AccountsFixtures
+  import Chathams.ClaimsFixtures
 
   alias Blank.Audit
+  alias Chathams.Claims
   alias Chathams.Ledger
 
   setup %{conn: conn} do
@@ -64,6 +66,84 @@ defmodule ChathamsWeb.Admin.PaymentsLiveTest do
     assert [payment] = Ledger.list_payments()
     assert payment.method == "bank_transfer"
     assert Decimal.equal?(Ledger.balance(staff), Decimal.new("-5.00"))
+  end
+
+  test "does not record a payment while a pending claim is unanswered, for cash and bank transfer",
+       %{conn: conn} do
+    for method <- ["cash", "bank_transfer"] do
+      staff = staff_fixture()
+      claim = claim_fixture(staff, %{amount: "12.50", paid_on: ~D[2026-11-03]})
+
+      {:ok, view, _html} = live(conn, "/admin/payments/new")
+
+      html =
+        view
+        |> form("#payment-form",
+          item_params: %{
+            staff_sid: staff.sid,
+            amount: "12.50",
+            method: method,
+            received_on: "2026-11-05"
+          }
+        )
+        |> render_submit()
+
+      assert Ledger.list_payments() == []
+      assert Claims.get_claim!(claim.id).status == "pending"
+      assert html =~ "claim-offer"
+    end
+  end
+
+  test "records a separate payment when the admin says the claim is separate", %{conn: conn} do
+    staff = staff_fixture()
+    claim = claim_fixture(staff, %{amount: "12.50", paid_on: ~D[2026-11-03]})
+
+    {:ok, view, _html} = live(conn, "/admin/payments/new")
+
+    view
+    |> form("#payment-form",
+      item_params: %{
+        staff_sid: staff.sid,
+        amount: "12.50",
+        method: "cash",
+        received_on: "2026-11-05"
+      }
+    )
+    |> render_submit()
+
+    view |> element("#record-separate") |> render_click()
+
+    assert [payment] = Ledger.list_payments()
+    assert payment.method == "cash"
+    assert Claims.get_claim!(claim.id).status == "pending"
+  end
+
+  test "settles the pending claim with the payment the admin confirmed", %{conn: conn} do
+    staff = staff_fixture()
+    claim = claim_fixture(staff, %{amount: "12.50", paid_on: ~D[2026-11-03]})
+
+    {:ok, view, _html} = live(conn, "/admin/payments/new")
+
+    view
+    |> form("#payment-form",
+      item_params: %{
+        staff_sid: staff.sid,
+        amount: "10.00",
+        method: "bank_transfer",
+        received_on: "2026-11-05"
+      }
+    )
+    |> render_submit()
+
+    view
+    |> element("#claim-offer-#{claim.id} button[phx-click='confirm_claim']")
+    |> render_click()
+
+    assert [payment] = Ledger.list_payments()
+    assert payment.payment_claim_id == claim.id
+    assert payment.received_on == ~D[2026-11-05]
+    assert Decimal.equal?(payment.amount, Decimal.new("10.00"))
+    assert Claims.get_claim!(claim.id).status == "confirmed"
   end
 
   defp log_in_admin(conn) do

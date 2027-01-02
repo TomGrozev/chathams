@@ -10,8 +10,20 @@ defmodule ChathamsWeb.SheetComponents do
   import Phoenix.HTML, only: [raw: 1]
 
   alias Chathams.Sheet.Template
+  alias Chathams.Sheet.TextFit
 
   @qr_error_correction :m
+
+  # Full font size in points and line height of each kind of text.
+  @type_scale %{
+    title: {19.0, 1.0},
+    tagline: {9.0, 1.2},
+    instruction: {9.0, 1.2},
+    column_heading: {8.0, 1.2},
+    name: {11.0, 1.15},
+    blank_row_instruction: {7.0, 1.1},
+    footer: {7.0, 1.2}
+  }
 
   attr :pages, :list, required: true
   attr :settings, :map, required: true
@@ -22,22 +34,39 @@ defmodule ChathamsWeb.SheetComponents do
     ~H"""
     <div id={@id} class="ledger-sheet">
       <style>
+        <%!-- Atkinson Hyperlegible slashes its zero, and staff could copy a slashed
+        zero into a box, so digits come from Inter. Inter also prints the letters that
+        Atkinson Hyperlegible lacks, such as the macron vowels. The paths are plain
+        because verified routes here would tie the router into a compile-time cycle. --%>
+        @font-face { font-family: "Ledger Digits"; font-weight: 400; unicode-range: U+30-39;
+          src: url("/fonts/Inter-Regular.ttf") format("truetype"); }
+        @font-face { font-family: "Ledger Digits"; font-weight: 700; unicode-range: U+30-39;
+          src: url("/fonts/Inter-Bold.ttf") format("truetype"); }
+        @font-face { font-family: "Ledger Text"; font-weight: 400;
+          src: url("/fonts/AtkinsonHyperlegible-Regular.ttf") format("truetype"); }
+        @font-face { font-family: "Ledger Text"; font-weight: 700;
+          src: url("/fonts/AtkinsonHyperlegible-Bold.ttf") format("truetype"); }
+        @font-face { font-family: "Ledger Fallback"; font-weight: 400;
+          src: url("/fonts/Inter-Regular.ttf") format("truetype"); }
+        @font-face { font-family: "Ledger Fallback"; font-weight: 700;
+          src: url("/fonts/Inter-Bold.ttf") format("truetype"); }
         .ledger-sheet { background: #fff; color: #000; }
         .ledger-sheet * { box-sizing: border-box; }
         .ledger-page { position: relative; overflow: hidden; width: 297mm; height: 210mm;
           background: #fff; color: #000; margin: 0 auto; }
-        .ledger-sheet p { margin: 0; font-family: "Atkinson Hyperlegible", "DejaVu Sans", Arial, sans-serif; }
+        <%!-- geometricPrecision keeps the browser from rounding letter widths to whole
+        pixels, so lines are as long as Chathams.Sheet.TextFit expects. --%>
+        .ledger-sheet p { margin: 0; text-rendering: geometricPrecision;
+          font-family: "Ledger Digits", "Ledger Text", "Ledger Fallback", sans-serif; }
         .ledger-marker { position: absolute; }
-        .ledger-text { position: absolute; overflow: hidden; }
-        .ledger-title { font-size: 19pt; font-weight: 700; line-height: 1; }
-        .ledger-tagline { font-size: 9pt; line-height: 1.2; }
-        .ledger-instruction { font-size: 8pt; line-height: 1.2; }
+        <%!-- Nothing is clipped: TextFit keeps the lines inside the slot, and clipping
+        would cut the upper accent off a letter such as ễ. --%>
+        .ledger-text { position: absolute; overflow-wrap: anywhere; }
+        .ledger-title { font-weight: 700; }
         .ledger-instruction-lead { font-weight: 700; }
-        .ledger-column-heading { font-size: 8pt; font-weight: 700; line-height: 1; white-space: nowrap; }
-        .ledger-name { font-size: 11pt; font-weight: 700; line-height: 1.15; }
+        .ledger-column-heading { font-weight: 700; }
+        .ledger-name { font-weight: 700; }
         .ledger-sid { font-size: 9pt; letter-spacing: 0.14em; line-height: 1; }
-        .ledger-blank-instruction { font-size: 7pt; line-height: 1.1; }
-        .ledger-footer { font-size: 7pt; line-height: 1.2; }
         .ledger-box { position: absolute; border: 0.3mm solid #b0b0b0; }
         .ledger-sid-cell { position: absolute; border: 0.3mm solid #b0b0b0; }
         .ledger-qr { position: absolute; }
@@ -45,6 +74,7 @@ defmodule ChathamsWeb.SheetComponents do
         .ledger-preview { overflow: auto; max-width: 100%; }
         @media print {
           @page { size: A4 landscape; margin: 0; }
+          .ledger-preview { overflow: visible; max-width: none; }
           .ledger-sheet { margin: 0; }
           .ledger-page { margin: 0; break-after: page; }
           .ledger-page:last-child { break-after: auto; }
@@ -84,7 +114,7 @@ defmodule ChathamsWeb.SheetComponents do
           data-rect
           data-kind="text"
           data-slot="sheet_title"
-          style={rect_style(Template.title_slot())}
+          style={text_style(Template.title_slot(), :title, [{:bold, @settings.sheet_title}])}
         >
           {@settings.sheet_title}
         </p>
@@ -94,7 +124,7 @@ defmodule ChathamsWeb.SheetComponents do
           data-rect
           data-kind="text"
           data-slot="sheet_tagline"
-          style={rect_style(Template.tagline_slot())}
+          style={text_style(Template.tagline_slot(), :tagline, [{:regular, @settings.sheet_tagline}])}
         >
           {@settings.sheet_tagline}
         </p>
@@ -105,7 +135,12 @@ defmodule ChathamsWeb.SheetComponents do
           data-rect
           data-kind="text"
           data-slot={slot.slot}
-          style={rect_style(slot)}
+          style={
+            text_style(slot, :instruction, [
+              {:bold, Map.fetch!(@settings, slot.lead)}
+              | Enum.map(slot.body, &{:regular, Map.fetch!(@settings, &1)})
+            ])
+          }
         >
           <span class="ledger-instruction-lead">{Map.fetch!(@settings, slot.lead)}</span>{" "}
           <span>{Enum.map_join(slot.body, " ", &Map.fetch!(@settings, &1))}</span>
@@ -117,7 +152,7 @@ defmodule ChathamsWeb.SheetComponents do
           data-rect
           data-kind="text"
           data-slot={slot.slot}
-          style={rect_style(slot)}
+          style={text_style(slot, :column_heading, [{:bold, Map.fetch!(@settings, slot.slot)}])}
         >
           {Map.fetch!(@settings, slot.slot)}
         </p>
@@ -139,9 +174,11 @@ defmodule ChathamsWeb.SheetComponents do
               data-rect
               data-kind="name"
               data-row={row_number}
-              style={rect_style(Template.name_slot(row_number))}
+              style={
+                text_style(Template.name_slot(row_number), :name, [{:bold, staff_name(row.staff)}])
+              }
             >
-              {row.staff.full_name || row.staff.first_name <> " " <> row.staff.last_name}
+              {staff_name(row.staff)}
             </p>
             <p
               class="ledger-text ledger-sid"
@@ -168,7 +205,11 @@ defmodule ChathamsWeb.SheetComponents do
               data-rect
               data-kind="blank_row_instruction"
               data-row={row_number}
-              style={rect_style(Template.blank_row_instruction(row_number))}
+              style={
+                text_style(Template.blank_row_instruction(row_number), :blank_row_instruction, [
+                  {:regular, @settings.sheet_blank_row_instruction}
+                ])
+              }
             >
               {@settings.sheet_blank_row_instruction}
             </p>
@@ -202,7 +243,7 @@ defmodule ChathamsWeb.SheetComponents do
           data-rect
           data-kind="text"
           data-slot={slot.slot}
-          style={rect_style(slot)}
+          style={text_style(slot, :footer, [{:regular, Map.fetch!(@settings, slot.slot)}])}
         >
           {Map.fetch!(@settings, slot.slot)}
         </p>
@@ -222,6 +263,14 @@ defmodule ChathamsWeb.SheetComponents do
         {"1", x} <- Enum.with_index(String.graphemes(row), 1) do
       {x, y}
     end
+  end
+
+  defp staff_name(staff), do: staff.full_name || "#{staff.first_name} #{staff.last_name}"
+
+  defp text_style(rect, kind, runs) do
+    {points, line_height} = Map.fetch!(@type_scale, kind)
+    size = TextFit.font_size(runs, rect, points: points, line_height: line_height)
+    "#{rect_style(rect)}; font-size: #{size}pt; line-height: #{line_height}"
   end
 
   defp rect_style(rect) do

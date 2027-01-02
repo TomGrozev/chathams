@@ -16,7 +16,7 @@ defmodule Chathams.RemindersTest do
   alias Chathams.Clock
   alias Chathams.Ledger
   alias Chathams.Reminders
-  alias Chathams.Reminders.{Reminder, Worker}
+  alias Chathams.Reminders.{Email, Reminder, Worker}
   alias Chathams.Repo
   alias Chathams.Reports
   alias Chathams.Settings
@@ -168,6 +168,27 @@ defmodule Chathams.RemindersTest do
 
     on_exit(fn -> Application.delete_env(:chathams, Clock) end)
     :ok
+  end
+
+  describe "Email.reminder/1" do
+    test "keeps line breaks in the reminder text and bank details" do
+      staff = staff_fixture(%{first_name: "Ada", last_name: "Lovelace", email: "ada@example.com"})
+
+      email =
+        Email.reminder(%{
+          staff: staff,
+          level: :normal,
+          text: "First line\nSecond line",
+          balance: Decimal.new("12.40"),
+          last_collection_total: Decimal.new("12.40"),
+          claims: [],
+          bank_details: "Bank: Chathams\nAcct: 12-3456",
+          portal_url: "http://localhost/claims"
+        })
+
+      assert email.text_body =~ "First line\nSecond line"
+      assert email.text_body =~ "Bank: Chathams\nAcct: 12-3456"
+    end
   end
 
   describe "due?/2" do

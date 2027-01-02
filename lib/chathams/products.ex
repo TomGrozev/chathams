@@ -43,16 +43,16 @@ defmodule Chathams.Products do
   Returns the price list for the poster: available products only, grouped by
   category, then name.
 
-  The group key is the category text. Products with no category are grouped
-  under `"Other"`.
+  The group key is the category text. Products with no category share the
+  `"Other"` group.
   """
   @spec list_price_list() :: [{String.t(), [Product.t()]}]
   def list_price_list do
     Product
     |> where([p], p.available)
-    |> order_by([p], asc_nulls_last: p.category, asc: p.name)
+    |> order_by([p], asc: fragment("COALESCE(?, 'Other')", p.category), asc: p.name)
     |> Repo.all()
-    |> Enum.chunk_by(& &1.category)
+    |> Enum.chunk_by(&group_name/1)
     |> Enum.map(fn [first | _] = products -> {group_name(first), products} end)
   end
 
@@ -83,19 +83,23 @@ defmodule Chathams.Products do
   Updates a product, usually its price or available flag.
 
   A changed price also writes an `app.product_price_changed` audit entry with
-  the old and new price, so the log is readable as a price history.
+  the old and new price, so the log is readable as a price history. The update
+  and that entry are written in one transaction, so one cannot exist without
+  the other.
   """
   @spec update_product(Product.t(), map(), AuditLog.t()) ::
           {:ok, Product.t()} | {:error, Ecto.Changeset.t()}
   def update_product(%Product{} = product, attrs, audit_context \\ AuditLog.system()) do
-    case BlankContext.update(Repo, audit_context, product, attrs) do
-      {:ok, updated} ->
-        log_price_change(product.price, updated, audit_context)
-        {:ok, updated}
+    Repo.transaction(fn ->
+      case BlankContext.update(Repo, audit_context, product, attrs) do
+        {:ok, updated} ->
+          log_price_change(product.price, updated, audit_context)
+          updated
 
-      error ->
-        error
-    end
+        {:error, changeset} ->
+          Repo.rollback(changeset)
+      end
+    end)
   end
 
   defp log_price_change(nil, _updated, _audit_context), do: :ok

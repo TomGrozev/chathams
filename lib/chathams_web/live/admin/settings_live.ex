@@ -19,18 +19,6 @@ defmodule ChathamsWeb.Admin.SettingsLive do
       :reminder_limit,
       :updated_at
     ],
-    index_buttons: [
-      new: nil,
-      import: nil,
-      export: nil,
-      edit: [
-        icon: "hero-pencil-square",
-        variant: "primary",
-        text: "Edit settings",
-        action: :patch,
-        path: "1/edit"
-      ]
-    ],
     edit_fields: [
       :review_threshold,
       :duplicate_min_filled_boxes,
@@ -74,6 +62,42 @@ defmodule ChathamsWeb.Admin.SettingsLive do
   def handle_event(event, params, socket), do: super(event, params, socket)
 
   @impl Phoenix.LiveView
+  def render(%{live_action: :index} = assigns) do
+    assigns = assign(assigns, :edit_path, Path.join(assigns.active_link.url, "1/edit"))
+
+    ~H"""
+    <.header>
+      {Phoenix.Naming.humanize(@plural_name)}
+      <:actions>
+        <.button patch={@edit_path} variant="primary">
+          <.icon name="hero-pencil-square" class="h-5 w-5 mr-2" /> Edit settings
+        </.button>
+      </:actions>
+    </.header>
+
+    <.page_table
+      id={"#{@name}-table"}
+      filter_fields={@filter_fields}
+      async_result={@items}
+      plural_name={@plural_name}
+      rows={@streams.items}
+      meta={@meta}
+      path={@active_link.url}
+    >
+      <:col :let={{_, item}} :for={{field, field_def} <- @fields} field_def={field_def}>
+        <.field_list
+          id={"items-#{Map.get(item, :id)}"}
+          definition={field_def}
+          value={Map.get(item, field)}
+          schema={@schema}
+          time_zone={@time_zone}
+          path_prefix={@path_prefix}
+        />
+      </:col>
+    </.page_table>
+    """
+  end
+
   def render(%{live_action: :edit} = assigns) do
     assigns =
       assigns
@@ -101,12 +125,11 @@ defmodule ChathamsWeb.Admin.SettingsLive do
 
   def render(assigns), do: Blank.AdminPage.render(assigns)
 
+  # Staff can fill the first page, and the blank row instruction prints only on
+  # a blank row.
   defp preview_pages do
-    pages =
-      Accounts.list_staff()
-      |> Sheet.pages(extra_blank_sheets: 1)
-
-    [List.first(pages)]
+    first_page = Accounts.list_staff() |> Sheet.pages() |> Enum.take(1)
+    first_page ++ [Sheet.blank_page()]
   end
 
   defp preview_settings(assigns) do
