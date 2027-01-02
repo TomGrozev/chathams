@@ -1208,9 +1208,11 @@ defmodule Chathams.LedgerTest do
 
       assert Decimal.equal?(Ledger.balance(staff), Decimal.new("-5.00"))
 
-      assert [_, log] = Audit.list_all(where: [action: "app.adjustment_recorded"])
+      assert log =
+               Audit.list_all(where: [action: "app.adjustment_recorded"])
+               |> Enum.find(&(&1.params["amount"] == "3.00"))
+
       assert log.params["staff_sid"] == staff.sid
-      assert log.params["amount"] == "3.00"
       assert log.params["reason"] == "Bought off sheet"
     end
 
@@ -2360,7 +2362,7 @@ defmodule Chathams.LedgerTest do
   end
 
   defp scan_with(reads, attrs \\ %{}) do
-    scan = scan_fixture(attrs)
+    scan = scan_fixture(Map.put_new(attrs, :status, "reading"))
     :ok = Scans.record_reading(scan, reads)
     Scans.get_scan_with_pages!(scan.id)
   end

@@ -4,8 +4,10 @@ defmodule ChathamsWeb.Admin.ScanLive do
 
   The list shows every scan with its state. Reading runs in the background, so
   the page subscribes to scan changes and re-reads the list when one moves on.
-  A failed reading shows its error with Retry and Delete. An unposted scan can
-  be deleted with its records and files; a posted one cannot.
+  A failed reading shows its error with Retry and Delete; a scan still reading
+  shows Retry only when no read job is live, so an admin can restart a read
+  lost with the app. An unposted scan can be deleted with its records and
+  files; a posted one cannot.
   """
 
   use Blank.Web, :live_view
@@ -48,6 +50,7 @@ defmodule ChathamsWeb.Admin.ScanLive do
       |> assign(:scan, nil)
       |> assign(:upload_error, nil)
       |> assign(:form, to_form(%{"collected_on" => Clock.today()}, as: :scan))
+      |> assign(:reading_scan_ids, Scans.reading_scan_ids())
       |> stream(:scans, Scans.list_scans())
 
     {:ok, socket}
@@ -57,7 +60,10 @@ defmodule ChathamsWeb.Admin.ScanLive do
   def handle_params(%{"id" => id}, _url, socket) do
     case Integer.parse(id) do
       {scan_id, ""} ->
-        {:noreply, assign(socket, :scan, Scans.get_scan_with_pages!(scan_id))}
+        {:noreply,
+         socket
+         |> assign(:reading_scan_ids, Scans.reading_scan_ids())
+         |> assign(:scan, Scans.get_scan_with_pages!(scan_id))}
 
       _ ->
         {:noreply, socket}
@@ -93,6 +99,15 @@ defmodule ChathamsWeb.Admin.ScanLive do
 
       {:error, :not_failed} ->
         {:noreply, put_flash(socket, :error, "Only a failed scan can be retried.")}
+
+      {:error, :still_reading} ->
+        {:noreply,
+         socket
+         |> refresh()
+         |> put_flash(
+           :error,
+           "This scan is still being read. If the app was restarted, it will be picked up again within two hours."
+         )}
 
       {:error, :not_found} ->
         {:noreply, refresh(socket)}
@@ -167,6 +182,7 @@ defmodule ChathamsWeb.Admin.ScanLive do
 
   defp refresh(socket) do
     socket
+    |> assign(:reading_scan_ids, Scans.reading_scan_ids())
     |> stream(:scans, Scans.list_scans(), reset: true)
     |> refresh_scan()
   end
@@ -270,7 +286,7 @@ defmodule ChathamsWeb.Admin.ScanLive do
           class="mt-4 flex gap-2"
         >
           <button
-            :if={@scan.status == "failed"}
+            :if={retry_available?(@scan, @reading_scan_ids)}
             id="scan-retry"
             phx-click="retry"
             phx-value-id={@scan.id}
@@ -347,41 +363,43 @@ defmodule ChathamsWeb.Admin.ScanLive do
 
             <div :if={scan.status == "failed"} id={"scan-failure-#{scan.id}"} class="mt-2">
               <p class="text-sm text-error">{scan.read_error}</p>
-              <div class="mt-2 flex gap-2">
-                <button
-                  id={"scan-retry-#{scan.id}"}
-                  phx-click="retry"
-                  phx-value-id={scan.id}
-                  class="btn btn-sm"
-                >
-                  Retry
-                </button>
-                <button
-                  id={"scan-delete-#{scan.id}"}
-                  phx-click="delete"
-                  phx-value-id={scan.id}
-                  class="btn btn-sm btn-error"
-                >
-                  Delete
-                </button>
-              </div>
             </div>
 
-            <button
-              :if={scan.status in ["reading", "in_review"]}
-              id={"scan-delete-#{scan.id}"}
-              phx-click="delete"
-              phx-value-id={scan.id}
-              class="btn btn-sm btn-error mt-2"
+            <div
+              :if={scan.status in ["failed", "reading", "in_review"]}
+              class="mt-2 flex gap-2"
             >
-              Delete
-            </button>
+              <button
+                :if={retry_available?(scan, @reading_scan_ids)}
+                id={"scan-retry-#{scan.id}"}
+                phx-click="retry"
+                phx-value-id={scan.id}
+                class="btn btn-sm"
+              >
+                Retry
+              </button>
+              <button
+                id={"scan-delete-#{scan.id}"}
+                phx-click="delete"
+                phx-value-id={scan.id}
+                class="btn btn-sm btn-error"
+              >
+                Delete
+              </button>
+            </div>
           </div>
         </div>
       </section>
     <% end %>
     """
   end
+
+  defp retry_available?(%{status: "failed"}, _reading_scan_ids), do: true
+
+  defp retry_available?(%{status: "reading", id: id}, reading_scan_ids),
+    do: not MapSet.member?(reading_scan_ids, id)
+
+  defp retry_available?(_scan, _reading_scan_ids), do: false
 
   attr :scan, :map, required: true
 

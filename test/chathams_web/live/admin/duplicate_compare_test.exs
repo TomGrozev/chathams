@@ -134,7 +134,7 @@ defmodule ChathamsWeb.Admin.DuplicateCompareTest do
   end
 
   defp read_scan(reads, name) do
-    scan = scan_fixture(%{original_file_name: name})
+    scan = scan_fixture(%{original_file_name: name, status: "reading"})
     :ok = Scans.record_reading(scan, reads)
     {:ok, scan} = Ledger.ingest_scan(Scans.get_scan_with_pages!(scan.id))
     scan

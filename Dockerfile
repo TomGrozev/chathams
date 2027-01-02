@@ -64,5 +64,6 @@ USER chathams
 
 EXPOSE 4000
 
-ENTRYPOINT ["/app/bin/chathams"]
-CMD ["start"]
+# bin/server runs bin/migrate (create the database when possible, then
+# migrate) before starting the release.
+CMD ["/app/bin/server"]

@@ -12,7 +12,7 @@ defmodule Chathams.Storage.Local do
   def put(key, body, opts) do
     with {:ok, path} <- path(key, opts) do
       path |> Path.dirname() |> File.mkdir_p!()
-      File.write(path, body)
+      replace(path, body)
     end
   end
 
@@ -35,6 +35,22 @@ defmodule Chathams.Storage.Local do
         {:error, :enoent} -> :ok
         error -> error
       end
+    end
+  end
+
+  # A repeated read writes over the files of a scan that may already be posted.
+  # Writing beside the file and renaming keeps the old one whole when the disk
+  # is full or the app stops part way.
+  defp replace(path, body) do
+    temporary = path <> "." <> Base.url_encode64(:crypto.strong_rand_bytes(9)) <> ".tmp"
+
+    with :ok <- File.write(temporary, body),
+         :ok <- File.rename(temporary, path) do
+      :ok
+    else
+      error ->
+        _ = File.rm(temporary)
+        error
     end
   end
 

@@ -63,10 +63,10 @@ defmodule ChathamsWeb.PortalComponents do
   def adjustment_label(%Adjustment{} = adjustment),
     do: "#{adjustment.reason}, " <> short_date(adjustment.entry_date)
 
-  @doc "Formats a day and month, or an empty string when the date is nil."
+  @doc "Formats a date as day month year, or an empty string when the date is nil."
   @spec short_date(Date.t() | nil) :: String.t()
   def short_date(nil), do: ""
-  def short_date(date), do: Calendar.strftime(date, "%-d %B")
+  def short_date(date), do: Calendar.strftime(date, "%-d %B %Y")
 
   @doc """
   Pairs each history entry, newest first as `Chathams.Ledger.staff_history/1`

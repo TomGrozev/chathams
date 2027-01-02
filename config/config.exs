@@ -42,13 +42,21 @@ config :chathams, Chathams.Storage,
   root: Path.expand("../tmp/scan_storage", __DIR__)
 
 # Oban owns background work. Queues are here so dev and test start; deploy
-# config sets the time zone and the production queue sizes. Scan expiry and
-# reminders run once a day; a test replaces the crontab with no plugins so
-# nothing fires.
+# config sets the Cron plugin's time zone and the production queue sizes. Scan
+# expiry and reminders run once a day; a test replaces the crontab with no
+# plugins so nothing fires.
+#
+# Lifeline rescues jobs left executing by a killed or redeployed node. Measured
+# here on 2 schedulers: one A4 sheet renders and reads in 4.2 s warm (5.7 s
+# cold), and its PDF page is 60 KB. Estimated worst case at the 50 MB upload
+# cap: about 840 such pages, or roughly 59 minutes. Real scans are larger per
+# page, so fewer fit; two hours keeps a clear margin over the worst case and
+# shortens the admin's wait for a stuck read.
 config :chathams, Oban,
   repo: Chathams.Repo,
   queues: [scan_reading: 2, scan_expiry: 1, reminders: 1],
   plugins: [
+    {Oban.Plugins.Lifeline, rescue_after: {2, :hours}},
     {Oban.Plugins.Cron,
      crontab: [
        {"0 3 * * *", Chathams.Scans.ExpiryWorker},

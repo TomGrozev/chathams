@@ -64,7 +64,14 @@ defmodule ChathamsWeb.Admin.SettingsLive do
       :not_staff_text
     ]
 
-  defoverridable render: 1
+  defoverridable render: 1, handle_event: 3
+
+  # The settings table holds one row: deleting it loses every saved value and
+  # the next mount replaces it with defaults.
+  @impl Phoenix.LiveView
+  def handle_event("delete", _params, socket), do: {:noreply, socket}
+
+  def handle_event(event, params, socket), do: super(event, params, socket)
 
   @impl Phoenix.LiveView
   def render(%{live_action: :edit} = assigns) do
@@ -105,15 +112,19 @@ defmodule ChathamsWeb.Admin.SettingsLive do
   defp preview_settings(assigns) do
     params =
       case assigns[:form] do
-        %Phoenix.HTML.Form{params: %{"item_params" => params}} -> params
+        %Phoenix.HTML.Form{params: %{"item_params" => %{} = inner}} -> inner
+        %Phoenix.HTML.Form{params: %{} = params} -> params
         _ -> %{}
       end
 
+    sheet_fields = Map.new(Setting.__schema__(:fields), &{Atom.to_string(&1), &1})
+
     overrides =
       for {key, value} <- params,
-          String.starts_with?(key, "sheet_"),
+          field = sheet_fields[key],
+          is_binary(value),
           into: %{} do
-        {String.to_existing_atom(key), value}
+        {field, value}
       end
 
     base = assigns[:item] || Settings.default()

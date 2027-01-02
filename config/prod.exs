@@ -20,7 +20,8 @@ config :chathams, ChathamsWeb.Endpoint,
 # Configure Swoosh API Client
 config :swoosh, api_client: Swoosh.ApiClient.Req
 
-# Disable Swoosh Local Memory Storage
+# Keep Swoosh local memory storage off. Production refuses MAIL_ADAPTER=local,
+# which would store mail in memory and send nothing.
 config :swoosh, local: false
 
 # Do not print debug messages in production

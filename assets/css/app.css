@@ -2,7 +2,7 @@
    https://tailwindcss.com/docs/configuration */
 
 @import "tailwindcss" source(none);
-@source "../../../blank/lib/**/*.*ex";
+@source "../../deps/blank/lib/**/*.*ex";
 @source "../css";
 @source "../js";
 @source "../../lib/chathams_web";

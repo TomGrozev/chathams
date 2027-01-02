@@ -6,6 +6,7 @@ defmodule Chathams.Scans.ReadWorkerTest do
 
   import Chathams.ScansFixtures
 
+  alias Chathams.Repo
   alias Chathams.Scan.ReaderStub
   alias Chathams.Scans
   alias Chathams.Scans.ReadWorker
@@ -70,6 +71,47 @@ defmodule Chathams.Scans.ReadWorkerTest do
     scan = Scans.get_scan!(scan.id)
     assert scan.status == "failed"
     assert scan.read_error =~ "page render failed"
+  end
+
+  test "a repeated job leaves a scan already in review unchanged" do
+    scan = upload_fixture()
+
+    assert :ok = perform_job(ReadWorker, %{"scan_id" => scan.id})
+    assert :ok = perform_job(ReadWorker, %{"scan_id" => scan.id})
+
+    scan = Scans.get_scan_with_pages!(scan.id)
+    assert scan.status == "in_review"
+    assert [%{number: 1}] = scan.pages
+  end
+
+  test "a repeated reading does not duplicate pages or overwrite in review" do
+    scan = upload_fixture()
+
+    assert :ok = Scans.record_reading(scan, [ReaderStub.page_read()])
+    assert :ok = Scans.record_reading(scan, [ReaderStub.page_read()])
+
+    scan = Scans.get_scan_with_pages!(scan.id)
+    assert scan.status == "in_review"
+    assert [%{number: 1}] = scan.pages
+  end
+
+  test "Lifeline makes an interrupted read job available again" do
+    scan = scan_fixture(%{status: "reading"})
+    {:ok, job} = ReadWorker.new(%{"scan_id" => scan.id}) |> Oban.insert()
+
+    job =
+      job
+      |> Ecto.Changeset.change(
+        state: "executing",
+        attempt: 1,
+        attempted_at: DateTime.add(DateTime.utc_now(), -600, :second)
+      )
+      |> Repo.update!()
+
+    assert {:ok, [rescued]} =
+             Oban.Engine.rescue_jobs(Oban.config(), Oban.Job, rescue_after: 60_000)
+
+    assert rescued == %{id: job.id, queue: "scan_reading", state: "available"}
   end
 
   test "retry re-enqueues the job and a successful read clears the error" do

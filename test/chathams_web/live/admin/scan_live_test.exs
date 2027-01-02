@@ -167,6 +167,30 @@ defmodule ChathamsWeb.Admin.ScanLiveTest do
     assert has_element?(view, "#scan-status-#{failed.id}", "Reading")
   end
 
+  test "a reading scan with no live job shows Retry and retries", %{conn: conn} do
+    scan = scan_fixture(%{status: "reading"})
+
+    {:ok, view, _html} = live(conn, "/admin/scans/#{scan.id}")
+
+    assert has_element?(view, "#scan-retry")
+
+    view |> element("#scan-retry") |> render_click()
+
+    assert Scans.get_scan!(scan.id).status == "reading"
+    assert_enqueued(worker: ReadWorker, args: %{scan_id: scan.id})
+  end
+
+  test "a reading scan with a live job hides Retry", %{conn: conn} do
+    scan = scan_fixture(%{status: "reading"})
+    {:ok, _job} = ReadWorker.new(%{"scan_id" => scan.id}) |> Oban.insert()
+
+    {:ok, view, _html} = live(conn, "/admin/scans/#{scan.id}")
+    refute has_element?(view, "#scan-retry")
+
+    {:ok, list, _html} = live(conn, "/admin/scans")
+    refute has_element?(list, "#scan-retry-#{scan.id}")
+  end
+
   test "deletes an unposted scan with its records and files", %{conn: conn} do
     scan = upload_fixture()
     perform_job(ReadWorker, %{"scan_id" => scan.id})

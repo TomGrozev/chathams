@@ -46,21 +46,31 @@ defmodule Chathams.Reminders do
   @type run :: %{sent: [Reminder.t()], failed: [{Staff.t(), term()}]}
 
   @doc """
-  Runs the daily reminder check and returns what went out.
+  Runs today's reminder check and returns what went out.
+
+  See `send_due/2` for the due day and how a repeated run avoids a second
+  email.
+  """
+  @spec send_due(String.t()) :: {:ok, run()}
+  def send_due(portal_url) when is_binary(portal_url) do
+    send_due(portal_url, Clock.today())
+  end
+
+  @doc """
+  Runs the reminder check for the due day `due_on` and returns what went out.
 
   A run first drops the streak of every staff member who is no longer due a
   reminder, then sends on a due day when reminders are enabled. Staff who are
   inactive, not in the Directory, have no email, or are in credit get none.
-  A staff member already reminded on this day is skipped, so running the job
-  twice sends nothing the second time.
+  A staff member already reminded on `due_on` is skipped, so a run repeated
+  after a failed delivery or an overlapping job sends only what is missing.
 
   `portal_url` is the public address of the staff portal the email links to.
   The caller supplies it so this context never reads the web layer.
   """
-  @spec send_due(String.t()) :: {:ok, run()}
-  def send_due(portal_url) when is_binary(portal_url) do
+  @spec send_due(String.t(), Date.t()) :: {:ok, run()}
+  def send_due(portal_url, %Date{} = due_on) when is_binary(portal_url) do
     settings = Settings.get()
-    today = Clock.today()
     balances = Ledger.balances()
     pending = Claims.pending_totals()
     staff = Accounts.list_staff()
@@ -68,8 +78,8 @@ defmodule Chathams.Reminders do
     reset_streaks(staff, balances, pending, settings)
 
     run =
-      if settings.reminders_enabled and due?(today, settings),
-        do: deliver(staff, balances, pending, settings, today, portal_url),
+      if settings.reminders_enabled and due?(due_on, settings),
+        do: deliver(staff, balances, pending, settings, due_on, portal_url),
         else: %{sent: [], failed: []}
 
     {:ok, run}
@@ -163,6 +173,21 @@ defmodule Chathams.Reminders do
       rem(div(Date.diff(date, @schedule_anchor), 7), settings.reminder_interval_weeks) == 0
   end
 
+  @doc """
+  Returns the first date after `date` that the schedule makes due.
+  """
+  @spec next_due_date(Date.t(), Settings.Setting.t()) :: Date.t()
+  def next_due_date(%Date{} = date, settings \\ Settings.get()) do
+    date
+    |> Date.add(1)
+    |> window(1, 7 * settings.reminder_interval_weeks)
+    |> Enum.find(&due?(&1, settings))
+  end
+
+  # One interval of days either side of the anchor date covers every weekday
+  # the schedule can land on.
+  defp window(date, step, span), do: Enum.map(0..span, &Date.add(date, &1 * step))
+
   ## Sending
 
   defp deliver(staff, balances, pending, settings, today, portal_url) do
@@ -189,20 +214,8 @@ defmodule Chathams.Reminders do
   defp send_one(staff, amount, balance, settings, today, portal_url, acc) do
     case claim(staff, today, amount, balance, settings) do
       {:ok, {reminder, level}} ->
-        email =
-          Email.reminder(%{
-            staff: staff,
-            level: level,
-            text: text(settings, level),
-            balance: balance,
-            last_collection_total: last_collection_total(staff),
-            claims: Claims.pending_claims(staff),
-            bank_details: settings.bank_details,
-            portal_url: portal_url
-          })
-
-        case Mailer.deliver(email) do
-          {:ok, _email} ->
+        case deliver_email(staff, level, balance, settings, portal_url) do
+          :ok ->
             %{acc | sent: acc.sent ++ [reminder]}
 
           {:error, reason} ->
@@ -213,6 +226,31 @@ defmodule Chathams.Reminders do
       :already_reminded ->
         acc
     end
+  end
+
+  # A raise or exit from the mailer is a failed delivery like any other: the
+  # claim must be released so the statement does not log an unsent reminder.
+  defp deliver_email(staff, level, balance, settings, portal_url) do
+    email =
+      Email.reminder(%{
+        staff: staff,
+        level: level,
+        text: text(settings, level),
+        balance: balance,
+        last_collection_total: last_collection_total(staff),
+        claims: Claims.pending_claims(staff),
+        bank_details: settings.bank_details,
+        portal_url: portal_url
+      })
+
+    case Mailer.deliver(email) do
+      {:ok, _email} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  rescue
+    error -> {:error, {:exception, Exception.message(error)}}
+  catch
+    kind, reason -> {:error, {kind, reason}}
   end
 
   # The staff row lock makes the streak read and bump one step, so the level

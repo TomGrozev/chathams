@@ -173,7 +173,11 @@ defmodule ChathamsWeb.Admin.CorrectionsLiveTest do
   # A page with a row that has no staff member can only be posted while the
   # page is excluded, which is the state that makes an inclusion unsafe.
   defp ownerless_posted_scan do
-    scan = Chathams.ScansFixtures.scan_fixture(%{collected_on: ~D[2026-11-01]})
+    scan =
+      Chathams.ScansFixtures.scan_fixture(%{
+        collected_on: ~D[2026-11-01],
+        status: "reading"
+      })
 
     :ok =
       Scans.record_reading(scan, [

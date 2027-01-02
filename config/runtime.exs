@@ -76,7 +76,8 @@ if config_env() == :prod do
   # TIME_ZONE defaults to Etc/UTC. Reminders and other scheduled work use it,
   # and Elixir uses it for time zone conversion (`Tz.TimeZoneDatabase` is set
   # in config/config.exs). Use an IANA name such as Europe/London.
-  config :chathams, :time_zone, optional_env.("TIME_ZONE", "Etc/UTC")
+  time_zone = optional_env.("TIME_ZONE", "Etc/UTC")
+  config :chathams, :time_zone, time_zone
 
   # ## Directory
   #
@@ -145,37 +146,16 @@ if config_env() == :prod do
 
   # ## Mail
   #
-  # MAIL_ADAPTER selects the Swoosh adapter: "smtp" (default) or "local"
-  # (in-memory, for a staging host with no relay). SMTP_RELAY is required for
-  # smtp. SMTP_PORT defaults to 587, SMTP_TLS to "if_available" and SMTP_AUTH
-  # to "always" when a username is set, otherwise "never". SMTP_USERNAME and
-  # SMTP_PASSWORD are optional unless the relay requires authentication.
-  mail_adapter =
-    case optional_env.("MAIL_ADAPTER", "smtp") do
-      "smtp" ->
-        Swoosh.Adapters.SMTP
-
-      "local" ->
-        Swoosh.Adapters.Local
-
-      other ->
-        raise """
-        environment variable MAIL_ADAPTER must be "smtp" or "local", got: #{inspect(other)}
-        """
-    end
-
-  smtp_username = System.get_env("SMTP_USERNAME")
-  smtp_password = System.get_env("SMTP_PASSWORD")
-
-  config :chathams, Chathams.Mailer,
-    adapter: mail_adapter,
-    relay: if(mail_adapter == Swoosh.Adapters.SMTP, do: required_env.("SMTP_RELAY")),
-    port: String.to_integer(optional_env.("SMTP_PORT", "587")),
-    username: smtp_username,
-    password: smtp_password,
-    tls: String.to_atom(optional_env.("SMTP_TLS", "if_available")),
-    auth:
-      String.to_atom(optional_env.("SMTP_AUTH", if(smtp_username, do: "always", else: "never")))
+  # MAIL_ADAPTER selects the Swoosh adapter: "smtp" (default). SMTP_RELAY is
+  # required for smtp. SMTP_PORT defaults to 587, or 465 when SMTP_SSL is true.
+  # SMTP_SSL selects implicit TLS for a relay on port 465. SMTP_TLS defaults to
+  # "if_available"; STARTTLS and implicit TLS both verify the relay's
+  # certificate and host name against the system CA certificates.
+  # SMTP_USERNAME and SMTP_PASSWORD are optional; when either is empty it is
+  # left out, and SMTP_AUTH defaults to "always" with a username, otherwise
+  # "never".
+  mail_options = Chathams.RuntimeConfig.mailer_options(System.get_env())
+  config :chathams, Chathams.Mailer, mail_options
 
   # ## Scan file storage
   #
@@ -209,11 +189,18 @@ if config_env() == :prod do
   # ## Background jobs
   #
   # Oban owns background work. Reading a scan runs here, two jobs per host,
-  # and the daily expiry and reminder runs have their own single queue.
+  # and the daily expiry and reminder runs have their own single queue. Oban
+  # reads the Cron time zone from the plugin options, where the crontab sits.
+  cron_plugins =
+    Chathams.RuntimeConfig.cron_time_zone(
+      Keyword.get(Application.get_env(:chathams, Oban, []), :plugins, []),
+      time_zone
+    )
+
   config :chathams, Oban,
     repo: Chathams.Repo,
-    timezone: optional_env.("TIME_ZONE", "Etc/UTC"),
-    queues: [scan_reading: 2, scan_expiry: 1, reminders: 1]
+    queues: [scan_reading: 2, scan_expiry: 1, reminders: 1],
+    plugins: cron_plugins
 
   config :chathams, :dns_cluster_query, System.get_env("DNS_CLUSTER_QUERY")
 

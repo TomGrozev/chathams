@@ -41,7 +41,12 @@ defmodule Chathams.LedgerFixtures do
   end
 
   defp post_scan(staff, amount, cash_amount, attrs) do
-    scan = ScansFixtures.scan_fixture(Map.put_new(attrs, :collected_on, ~D[2026-11-01]))
+    attrs =
+      attrs
+      |> Map.put_new(:collected_on, ~D[2026-11-01])
+      |> Map.put_new(:status, "reading")
+
+    scan = ScansFixtures.scan_fixture(attrs)
     :ok = Scans.record_reading(scan, [page(staff.sid, amount, cash_amount)])
     scan = Scans.get_scan_with_pages!(scan.id)
 

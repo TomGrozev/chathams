@@ -115,7 +115,7 @@ defmodule Chathams.IngestTest do
 
   test "post_scan/2 ingests a reading stored before rows existed and blocks on its flags" do
     staff = staff_fixture()
-    scan = scan_fixture(%{status: "in_review"})
+    scan = scan_fixture(%{status: "reading"})
 
     :ok =
       Scans.record_reading(scan, [
