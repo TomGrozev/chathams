@@ -125,8 +125,9 @@ defmodule Mix.Tasks.Chathams.Cnn.Train do
     Mix.shell().info("Downloading EMNIST to #{zip} ...")
 
     case Req.get(@url, into: File.stream!(zip, [:write]), receive_timeout: :infinity) do
-      %{status: 200} -> :ok
-      %{status: status} -> Mix.raise("EMNIST download failed with status #{status}")
+      {:ok, %{status: 200}} -> :ok
+      {:ok, %{status: status}} -> Mix.raise("EMNIST download failed with status #{status}")
+      {:error, reason} -> Mix.raise("EMNIST download failed: #{inspect(reason)}")
     end
   end
 
@@ -190,7 +191,11 @@ defmodule Mix.Tasks.Chathams.Cnn.Train do
     <<0, 0, 8, 3, count::32, rows::32, columns::32, pixels::binary>> =
       path |> File.read!() |> :zlib.gunzip()
 
-    Nx.from_binary(pixels, :u8) |> Nx.reshape({count, rows, columns})
+    # EMNIST stores every glyph transposed, so the raw rows and columns are
+    # swapped relative to the glyph as it was written.
+    Nx.from_binary(pixels, :u8)
+    |> Nx.reshape({count, rows, columns})
+    |> Nx.transpose(axes: [0, 2, 1])
   end
 
   defp read_idx1(path) do
@@ -267,16 +272,21 @@ defmodule Mix.Tasks.Chathams.Cnn.Train do
 
   defp evaluate(head, model_state, images, labels, opts) do
     {_init, predict} = Axon.build(Cnn.model(head), compiler: EXLA, mode: :inference)
+    total = Nx.axis_size(images, 0)
 
+    # Slice by hand so the last short batch counts its glyphs once each:
+    # `Nx.to_batched/3` repeats the first glyphs to fill a partial batch.
     correct =
-      images
-      |> Nx.to_batched(opts.batch_size)
-      |> Stream.zip(Nx.to_batched(labels, opts.batch_size))
-      |> Enum.reduce(0, fn {batch, targets}, correct ->
-        predicted = predict.(model_state, batch) |> Nx.argmax(axis: 1)
-        correct + Nx.to_number(Nx.sum(Nx.equal(predicted, targets)))
+      Enum.reduce(0..div(total - 1, opts.batch_size), 0, fn batch, correct ->
+        start = batch * opts.batch_size
+        count = min(opts.batch_size, total - start)
+        batch_images = Nx.take(images, Nx.iota({count}, type: :s64) |> Nx.add(start))
+        batch_labels = Nx.slice(labels, [start], [count])
+
+        predicted = predict.(model_state, batch_images) |> Nx.argmax(axis: 1)
+        correct + Nx.to_number(Nx.sum(Nx.equal(predicted, batch_labels)))
       end)
 
-    correct / Nx.axis_size(images, 0)
+    correct / total
   end
 end
